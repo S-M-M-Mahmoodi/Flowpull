@@ -84,9 +84,9 @@ if ($LASTEXITCODE -ne 0) { throw "Self-contained NativeHost publish failed." }
 Copy-CommonExtras -TargetDir $ScDir
 
 if ($CreateZip) {
-    Write-Host "=== Creating ZIP archives ==="
-    $FdZip = Join-Path $ArtifactsDir "Flowpull-v$Version-win-x64.zip"
-    $ScZip = Join-Path $ArtifactsDir "Flowpull-v$Version-win-x64-standalone.zip"
+    Write-Host "=== Creating portable ZIP archives ==="
+    $FdZip = Join-Path $ArtifactsDir "Flowpull-v$Version-win-x64-portable.zip"
+    $ScZip = Join-Path $ArtifactsDir "Flowpull-v$Version-win-x64-standalone-portable.zip"
     if (Test-Path $FdZip) { Remove-Item $FdZip -Force }
     if (Test-Path $ScZip) { Remove-Item $ScZip -Force }
 
@@ -156,8 +156,8 @@ if ($CreateInstaller) {
 if ($CreateZip -or $CreateInstaller) {
     Write-Host "=== Updating SHA256SUMS.txt ==="
     $DistNames = @(
-        "Flowpull-v$Version-win-x64.zip",
-        "Flowpull-v$Version-win-x64-standalone.zip",
+        "Flowpull-v$Version-win-x64-portable.zip",
+        "Flowpull-v$Version-win-x64-standalone-portable.zip",
         "Flowpull-v$Version-win-x64-Setup.exe",
         "Flowpull-v$Version-win-x64-FrameworkDependent-Setup.exe"
     )
