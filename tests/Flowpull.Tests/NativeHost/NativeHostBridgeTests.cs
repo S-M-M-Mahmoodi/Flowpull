@@ -25,7 +25,7 @@ public sealed class NativeHostBridgeTests
         }, pipeName);
         server.Start();
 
-        var bridge = new NativeHostBridge(pipeName);
+        var bridge = new NativeHostBridge(pipeName, connectTimeout: TimeSpan.FromSeconds(3));
         using var input = new MemoryStream();
         using var output = new MemoryStream();
 

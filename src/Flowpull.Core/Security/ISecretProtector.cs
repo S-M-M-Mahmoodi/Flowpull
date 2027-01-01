@@ -51,9 +51,17 @@ public sealed class DpapiSecretProtector : ISecretProtector
             return plaintext;
         }
 
-        byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
-        byte[] cipherBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
-        return Prefix + Convert.ToBase64String(cipherBytes);
+        try
+        {
+            byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
+            byte[] cipherBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            return Prefix + Convert.ToBase64String(cipherBytes);
+        }
+        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException)
+        {
+            // Never block startup or migration if the OS DPAPI profile cannot encrypt right now.
+            return plaintext;
+        }
     }
 
     public string? Unprotect(string storedValue)

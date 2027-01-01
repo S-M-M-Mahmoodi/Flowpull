@@ -1313,6 +1313,14 @@ public sealed class DownloadEngine
                 }
                 catch (Exception ex)
                 {
+                    string classified = ClassifyExceptionErrorCode(ex);
+                    if (classified is DownloadErrorCodes.DiskFull or DownloadErrorCodes.AccessDenied or DownloadErrorCodes.InvalidPath)
+                    {
+                        setFatalError(classified, ex.Message);
+                        await linkedCts.CancelAsync().ConfigureAwait(false);
+                        break;
+                    }
+
                     setWarning($"Worker #{workerId} error: {ex.Message}");
                     if (attempt >= maxAttempts)
                     {

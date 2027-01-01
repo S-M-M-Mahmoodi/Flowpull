@@ -384,7 +384,7 @@ public partial class App : Application
         {
             try
             {
-                CleanShutdownAsync().GetAwaiter().GetResult();
+                Task.Run(CleanShutdownAsync).Wait(TimeSpan.FromSeconds(5));
             }
             catch (Exception ex)
             {
@@ -409,7 +409,7 @@ public partial class App : Application
 
         if (_ipcServer is not null)
         {
-            await _ipcServer.DisposeAsync().ConfigureAwait(true);
+            await _ipcServer.DisposeAsync().ConfigureAwait(false);
             _ipcServer = null;
         }
 
@@ -418,13 +418,13 @@ public partial class App : Application
 
         if (_manager is not null)
         {
-            await _manager.DisposeAsync().ConfigureAwait(true);
+            await _manager.DisposeAsync().ConfigureAwait(false);
             _manager = null;
         }
 
         if (_store is not null)
         {
-            await _store.DisposeAsync().ConfigureAwait(true);
+            await _store.DisposeAsync().ConfigureAwait(false);
             _store = null;
         }
 

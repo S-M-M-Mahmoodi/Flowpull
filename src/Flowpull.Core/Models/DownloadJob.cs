@@ -32,7 +32,8 @@ public sealed record DownloadJob(
     DateTimeOffset UpdatedUtc,
     DateTimeOffset? CompletedUtc,
     int SortOrder,
-    PauseReason PauseReason = PauseReason.None)
+    PauseReason PauseReason = PauseReason.None,
+    bool FileNameUserSpecified = false)
 {
     public ResourceMetadata? ToKnownMetadata()
     {

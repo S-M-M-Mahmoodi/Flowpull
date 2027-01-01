@@ -428,6 +428,109 @@ public sealed class DownloadManagerIntegrationTests : IDisposable
         Assert.Equal(DownloadErrorCodes.DiskFull, DownloadEngine.ClassifyExceptionErrorCode(diskFullEx));
     }
 
+    [Fact]
+    public async Task CleanExitInterruptedJob_AutoResumesOnRestart_WhileUserPausedStaysPaused()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(512 * 1024, seed: 305);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            WriteChunkSize = 16_384,
+            DelayBetweenChunksMs = 20
+        });
+
+        Guid activeId;
+        Guid userPausedId;
+
+        await using (var store1 = new FlowpullDbStore(_dbPath, _tempDir))
+        await using (var manager1 = new DownloadManager(store1, engineOverrides: new DownloadEngineOptions { MinSplitSizeBytes = 256 * 1024 }))
+        {
+            await manager1.InitializeAsync(autoResumeInterrupted: true, startScheduler: false);
+
+            var userPaused = await manager1.AddDownloadAsync(new AddDownloadOptions
+            {
+                Url = server.GetFileUri("/manual-pause.bin"),
+                StartImmediately = false
+            });
+            userPausedId = userPaused.Id;
+            await store1.UpdateDownloadAsync(userPaused with { PauseReason = PauseReason.User });
+
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager1.ProgressUpdated += (_, snap) =>
+            {
+                if (snap.DownloadedBytes >= 32 * 1024)
+                {
+                    started.TrySetResult(true);
+                }
+            };
+
+            var active = await manager1.AddDownloadAsync(new AddDownloadOptions
+            {
+                Url = server.GetFileUri("/clean-exit.bin"),
+                MaxConnections = 1,
+                StartImmediately = true
+            });
+            activeId = active.Id;
+
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // Disposing manager1 performs a clean shutdown, marking the in-flight job Paused + PauseReason.Interrupted.
+        }
+
+        await using (var store2 = new FlowpullDbStore(_dbPath, _tempDir))
+        {
+            await store2.InitializeAsync();
+            var afterCleanExit = await store2.GetDownloadAsync(activeId);
+            Assert.NotNull(afterCleanExit);
+            Assert.Equal(DownloadStatus.Paused, afterCleanExit!.Status);
+            Assert.Equal(PauseReason.Interrupted, afterCleanExit.PauseReason);
+        }
+
+        // Reopen with AutoResumeInterruptedOnStartup = true (default).
+        await using (var store3 = new FlowpullDbStore(_dbPath, _tempDir))
+        await using (var manager3 = new DownloadManager(store3, engineOverrides: new DownloadEngineOptions { MinSplitSizeBytes = 256 * 1024 }))
+        {
+            await manager3.InitializeAsync(autoResumeInterrupted: null, startScheduler: false);
+
+            var completed = await WaitForStatusAsync(manager3, activeId, DownloadStatus.Completed, TimeSpan.FromSeconds(20));
+            Assert.Equal(DownloadStatus.Completed, completed.Status);
+            Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+
+            var stillPaused = await manager3.GetJobAsync(userPausedId);
+            Assert.Equal(DownloadStatus.Paused, stillPaused!.Status);
+            Assert.Equal(PauseReason.User, stillPaused.PauseReason);
+        }
+    }
+
+    [Fact]
+    public async Task ContentDisposition_DoesNotOverwriteUserSpecifiedExtensionlessFileName()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(64 * 1024, seed: 306);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ContentType = "application/pdf",
+            ContentDispositionFileName = "report.pdf"
+        });
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store);
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var job = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/get/42"),
+            FileName = "myfile",
+            StartImmediately = true
+        });
+        Assert.True(job.FileNameUserSpecified);
+
+        var completed = await WaitForStatusAsync(manager, job.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal("myfile", completed.FileName);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+    }
+
     private sealed class MutableUtcTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;

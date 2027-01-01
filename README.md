@@ -8,7 +8,7 @@
 [![Version](https://img.shields.io/badge/version-1.0.1-blue.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull/releases/tag/v1.0.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
 [![.NET](https://img.shields.io/badge/.NET-10%20LTS%20(WPF)-512BD4.svg)](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
-[![Tests](https://img.shields.io/badge/tests-82%20C%23%20%7C%209%20extension%20passed-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
+[![Tests](https://img.shields.io/badge/tests-87%20C%23%20%7C%209%20extension%20passed-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A lightweight, local-first, zero-telemetry native Windows download manager and accelerator built **clean-room** on **C# / WPF / .NET 10 (LTS)** with a **TypeScript Chromium Manifest V3** extension.
@@ -113,7 +113,7 @@ Alternative built-in dark theme (also supports `dark`, `arctic`, `sapphire`, `ab
 # Build (warnings treated as errors)
 dotnet build Flowpull.sln -c Release
 
-# Run full unit, integration, NativeHost E2E, updater, and stress tests (82/82)
+# Run full unit, integration, NativeHost E2E, updater, and stress tests (87/87)
 dotnet test Flowpull.sln -c Release --no-build
 ```
 

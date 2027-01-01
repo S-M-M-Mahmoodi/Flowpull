@@ -334,7 +334,6 @@ internal static class ResponseValidator
 
         // Check for plain-text server throttling/error messages disguised as 200/206 payloads.
         bool checkErrorSignatures = !expectsTextOrHtml ||
-                                    requestedStart > 0 ||
                                     (expectedTotalLength.HasValue && expectedTotalLength.Value >= 4096 && reachedEof && buffer.Length < 4096);
 
         if (checkErrorSignatures)

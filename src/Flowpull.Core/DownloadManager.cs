@@ -138,7 +138,9 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             CreatedUtc: now,
             UpdatedUtc: now,
             CompletedUtc: null,
-            SortOrder: Interlocked.Increment(ref _nextSortOrder));
+            SortOrder: Interlocked.Increment(ref _nextSortOrder),
+            PauseReason: PauseReason.None,
+            FileNameUserSpecified: !string.IsNullOrWhiteSpace(options.FileName));
 
         await _store.InsertDownloadAsync(job, cancellationToken).ConfigureAwait(false);
         JobAdded?.Invoke(this, job);
@@ -657,7 +659,8 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 Guid finalCategoryId = current.CategoryId;
 
                 string? suggested = result.Metadata?.SuggestedFileName;
-                if (!string.IsNullOrWhiteSpace(suggested) &&
+                if (!current.FileNameUserSpecified &&
+                    !string.IsNullOrWhiteSpace(suggested) &&
                     ShouldApplySuggestedFileName(current.FileName, suggested))
                 {
                     try

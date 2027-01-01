@@ -116,4 +116,36 @@ public sealed class ResponseValidatorTests
 
         Assert.True(result.IsValid);
     }
+
+    [Theory]
+    [InlineData("http://example.com/a.log", "text/plain", 5_000_000L, "2027-01-01 WARN access denied for token abc")]
+    [InlineData("http://example.com/a.log", "text/plain", 2_000_000L, "2027-01-01 ERROR service unavailable from upstream")]
+    [InlineData("http://example.com/d.csv", "text/csv", 7_000_000L, "id,msg\n102,rate limit exceeded retry\n")]
+    public void ValidateInitialPayloadBytes_AllowsSecondarySegmentsOfLargeTextFilesWithErrorPhrases(
+        string url,
+        string contentType,
+        long requestedStart,
+        string body)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(body);
+        var baseline = new ResourceMetadata(
+            new Uri(url),
+            TotalLength: 10_000_000,
+            SupportsRange: true,
+            ETag: "\"v1\"",
+            LastModified: null,
+            ContentType: contentType,
+            SuggestedFileName: null);
+
+        var result = ResponseValidator.ValidateInitialPayloadBytes(
+            payload,
+            reachedEof: false,
+            requestedStart: requestedStart,
+            responseContentType: contentType,
+            baseline: baseline,
+            url: new Uri(url),
+            expectedTotalLength: 10_000_000);
+
+        Assert.True(result.IsValid);
+    }
 }

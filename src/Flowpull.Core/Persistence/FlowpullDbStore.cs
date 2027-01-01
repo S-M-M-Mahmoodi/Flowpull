@@ -12,7 +12,7 @@ namespace Flowpull.Core.Persistence;
 /// </summary>
 public sealed class FlowpullDbStore : IAsyncDisposable
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -130,7 +130,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     updated_utc TEXT NOT NULL,
                     completed_utc TEXT NULL,
                     sort_order INTEGER NOT NULL,
-                    pause_reason INTEGER NOT NULL DEFAULT 0
+                    pause_reason INTEGER NOT NULL DEFAULT 0,
+                    file_name_user_specified INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_downloads_queue_status
@@ -198,14 +199,14 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     etag, last_modified, content_type, headers_json,
                     proxy_mode, proxy_host, proxy_port, proxy_username, proxy_password, is_proxy_overridden,
                     max_connections, rate_limit_bps, error_code, error_message,
-                    created_utc, updated_utc, completed_utc, sort_order, pause_reason
+                    created_utc, updated_utc, completed_utc, sort_order, pause_reason, file_name_user_specified
                 ) VALUES (
                     $id, $url, $final_url, $destination_path, $temp_file_path, $file_name,
                     $category_id, $queue_id, $status, $total_bytes, $downloaded_bytes, $supports_range,
                     $etag, $last_modified, $content_type, $headers_json,
                     $proxy_mode, $proxy_host, $proxy_port, $proxy_username, $proxy_password, $is_proxy_overridden,
                     $max_connections, $rate_limit_bps, $error_code, $error_message,
-                    $created_utc, $updated_utc, $completed_utc, $sort_order, $pause_reason
+                    $created_utc, $updated_utc, $completed_utc, $sort_order, $pause_reason, $file_name_user_specified
                 );
                 """;
             BindDownloadParameters(cmd, job);
@@ -256,7 +257,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     updated_utc = $updated_utc,
                     completed_utc = $completed_utc,
                     sort_order = $sort_order,
-                    pause_reason = $pause_reason
+                    pause_reason = $pause_reason,
+                    file_name_user_specified = $file_name_user_specified
                 WHERE id = $id;
                 """;
             BindDownloadParameters(cmd, job);
@@ -451,7 +453,21 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             await using (var selectCmd = conn.CreateCommand())
             {
                 selectCmd.Transaction = tx;
-                selectCmd.CommandText = "SELECT id FROM downloads WHERE status IN ($probing, $downloading);";
+                if (requeueInterrupted)
+                {
+                    selectCmd.CommandText = """
+                        SELECT id FROM downloads
+                        WHERE status IN ($probing, $downloading)
+                           OR (status = $paused AND pause_reason = $interrupted);
+                        """;
+                    selectCmd.Parameters.AddWithValue("$paused", (int)DownloadStatus.Paused);
+                    selectCmd.Parameters.AddWithValue("$interrupted", (int)PauseReason.Interrupted);
+                }
+                else
+                {
+                    selectCmd.CommandText = "SELECT id FROM downloads WHERE status IN ($probing, $downloading);";
+                }
+
                 selectCmd.Parameters.AddWithValue("$probing", (int)DownloadStatus.Probing);
                 selectCmd.Parameters.AddWithValue("$downloading", (int)DownloadStatus.Downloading);
                 await using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -468,11 +484,26 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                 await using (var updateJobs = conn.CreateCommand())
                 {
                     updateJobs.Transaction = tx;
-                    updateJobs.CommandText = """
-                        UPDATE downloads
-                        SET status = $target, pause_reason = $pause_reason, updated_utc = $updated
-                        WHERE status IN ($probing, $downloading);
-                        """;
+                    if (requeueInterrupted)
+                    {
+                        updateJobs.CommandText = """
+                            UPDATE downloads
+                            SET status = $target, pause_reason = $pause_reason, updated_utc = $updated
+                            WHERE status IN ($probing, $downloading)
+                               OR (status = $paused AND pause_reason = $interrupted);
+                            """;
+                        updateJobs.Parameters.AddWithValue("$paused", (int)DownloadStatus.Paused);
+                        updateJobs.Parameters.AddWithValue("$interrupted", (int)PauseReason.Interrupted);
+                    }
+                    else
+                    {
+                        updateJobs.CommandText = """
+                            UPDATE downloads
+                            SET status = $target, pause_reason = $pause_reason, updated_utc = $updated
+                            WHERE status IN ($probing, $downloading);
+                            """;
+                    }
+
                     updateJobs.Parameters.AddWithValue("$target", targetStatus);
                     updateJobs.Parameters.AddWithValue("$pause_reason", pauseReason);
                     updateJobs.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToString("O"));
@@ -899,6 +930,18 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             await ProtectExistingDownloadSecretsAsync(conn, tx, cancellationToken).ConfigureAwait(false);
             await ProtectExistingProxyRuleSecretsAsync(conn, tx, cancellationToken).ConfigureAwait(false);
 
+            await ExecuteNonQueryAsync(conn, tx, "PRAGMA user_version = 1;", cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (userVersion < 2)
+        {
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "file_name_user_specified", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN file_name_user_specified INTEGER NOT NULL DEFAULT 0;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             await ExecuteNonQueryAsync(conn, tx, $"PRAGMA user_version = {CurrentSchemaVersion};", cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1196,6 +1239,7 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$completed_utc", job.CompletedUtc.HasValue ? job.CompletedUtc.Value.ToString("O") : DBNull.Value);
         cmd.Parameters.AddWithValue("$sort_order", job.SortOrder);
         cmd.Parameters.AddWithValue("$pause_reason", (int)job.PauseReason);
+        cmd.Parameters.AddWithValue("$file_name_user_specified", job.FileNameUserSpecified ? 1 : 0);
     }
 
     private DownloadJob ReadDownloadJob(SqliteDataReader r)
@@ -1217,6 +1261,7 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         PauseReason pauseReason = TryGetOrdinal(r, "pause_reason", out int prIdx) && !r.IsDBNull(prIdx)
             ? (PauseReason)r.GetInt32(prIdx)
             : PauseReason.None;
+        bool fileNameUserSpecified = TryGetOrdinal(r, "file_name_user_specified", out int fnIdx) && !r.IsDBNull(fnIdx) && r.GetInt32(fnIdx) != 0;
 
         return new DownloadJob(
             Id: Guid.Parse(GetString(r, "id")),
@@ -1245,7 +1290,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             UpdatedUtc: DateTimeOffset.Parse(GetString(r, "updated_utc")),
             CompletedUtc: completedStr is null ? null : DateTimeOffset.Parse(completedStr),
             SortOrder: GetInt32(r, "sort_order"),
-            PauseReason: pauseReason);
+            PauseReason: pauseReason,
+            FileNameUserSpecified: fileNameUserSpecified);
     }
 
     private static DownloadQueue ReadQueue(SqliteDataReader r)
