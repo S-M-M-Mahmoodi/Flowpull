@@ -16,5 +16,6 @@ public sealed record AddDownloadOptions
     public ProxyConfig? ProxyOverride { get; init; }
     public int? MaxConnections { get; init; }
     public long? PerDownloadRateLimitBytesPerSecond { get; init; }
+    public string? ExpectedChecksum { get; init; }
     public bool StartImmediately { get; init; } = true;
 }

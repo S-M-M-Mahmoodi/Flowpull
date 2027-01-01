@@ -13,6 +13,7 @@
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="{DynamicResource UiFontFamily}">
     <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
         <services:ResourceKeyToGeometryConverter x:Key="IconConverter" />
     </Window.Resources>
 
@@ -35,8 +36,11 @@
                 <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource SuccessSoftBrush}" BorderBrush="{DynamicResource SuccessBrush}" Margin="0,0,6,0">
                     <TextBlock Text="{Binding SupportsRangeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}" />
                 </Border>
-                <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource WarningSoftBrush}" BorderBrush="{DynamicResource WarningBrush}">
+                <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource WarningSoftBrush}" BorderBrush="{DynamicResource WarningBrush}" Margin="0,0,6,0">
                     <TextBlock Text="{Binding StatusText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource WarningBrush}" />
+                </Border>
+                <Border x:Name="ChecksumPill" Visibility="{Binding HasChecksumStatus, Converter={StaticResource BoolToVis}}" Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource CardElevatedBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}">
+                    <TextBlock x:Name="ChecksumPillText" Text="{Binding ChecksumBadgeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
                 </Border>
             </StackPanel>
 

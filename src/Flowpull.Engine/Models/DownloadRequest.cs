@@ -1,3 +1,4 @@
+using System.Net;
 using Flowpull.Engine.RateLimiting;
 
 namespace Flowpull.Engine.Models;
@@ -16,6 +17,7 @@ public sealed record DownloadRequest
     public required string DestinationPath { get; init; }
     public string? TempFilePath { get; init; }
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
+    public NetworkCredential? Credentials { get; init; }
     public ProxyConfig Proxy { get; init; } = ProxyConfig.Direct;
     public int MaxConnections { get; init; } = DefaultMaxConnections;
     public int InitialConnections { get; init; } = DefaultInitialConnections;
@@ -35,10 +37,15 @@ public sealed record DownloadRequest
     public Func<IReadOnlyList<SegmentCheckpoint>, ResourceMetadata?, CancellationToken, ValueTask>? OnCheckpointAsync { get; init; }
 
     /// <summary>
-    /// Future extension hook (e.g. Link Refresh for expired signed URLs).
-    /// Returns a replacement URL if refresh succeeds, or null otherwise.
+    /// Hook invoked on expired/rejected signed URLs (HTTP 403 without WWW-Authenticate or 410).
+    /// Returns a replacement URL (and optional updated headers) if refresh succeeds, or null otherwise.
     /// </summary>
-    public Func<Uri, int, CancellationToken, ValueTask<Uri?>>? OnLinkRefreshRequestedAsync { get; init; }
+    public Func<LinkRefreshContext, CancellationToken, ValueTask<LinkRefreshResult?>>? OnLinkRefreshRequestedAsync { get; init; }
+
+    /// <summary>
+    /// Hook invoked when the server returns an HTTP authentication challenge (401 or 403 with WWW-Authenticate).
+    /// </summary>
+    public Func<CredentialsRequestContext, CancellationToken, ValueTask<CredentialsPromptResult?>>? OnCredentialsRequestedAsync { get; init; }
 
     public int GetEffectiveMaxConnections() => Math.Clamp(MaxConnections, 1, 32);
 

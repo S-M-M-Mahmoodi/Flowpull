@@ -40,4 +40,7 @@
     <Geometry x:Key="IconPauseCircle">M12,3 A9,9 0 1 1 11.99,3 M10,9 V15 M14,9 V15</Geometry>
     <Geometry x:Key="IconAlertCircle">M12,3 A9,9 0 1 1 11.99,3 M12,8 V12.5 M12,15.5 V16</Geometry>
     <Geometry x:Key="IconClockCircle">M12,3 A9,9 0 1 1 11.99,3 M12,7.5 V12 L15,13.5</Geometry>
+    <Geometry x:Key="IconKey">M15,7 A4,4 0 1 1 14.99,7 M12.2,9.8 L4,18 V20 H7 V18 H9 V16 H11</Geometry>
+    <Geometry x:Key="IconRefresh">M20,12 A8,8 0 1 1 17.6,6.3 M20,4 V9 H15</Geometry>
+    <Geometry x:Key="IconShieldCheck">M12,3 L20,6 V11 C20,16 16.5,19.8 12,21 C7.5,19.8 4,16 4,11 V6 Z M8.5,12.2 L11,14.8 L15.8,9.8</Geometry>
 </ResourceDictionary>

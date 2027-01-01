@@ -48,8 +48,13 @@ public sealed class DownloadItemViewModel : ObservableObject
     private int _maxConnections;
     private long _rateLimitBps;
     private ProxyConfig _proxy = ProxyConfig.Direct;
+    private string? _errorCode;
     private string? _errorMessage;
+    private string? _warningMessage;
     private string? _lastWarning;
+    private string? _expectedChecksum;
+    private string? _computedChecksum;
+    private ChecksumStatus _checksumStatus;
     private IReadOnlyList<SegmentCheckpoint> _segments = [];
     private DateTimeOffset _createdUtc;
 
@@ -179,6 +184,7 @@ public sealed class DownloadItemViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsWaiting));
                 OnPropertyChanged(nameof(CanPause));
                 OnPropertyChanged(nameof(CanResume));
+                OnPropertyChanged(nameof(CanRefreshLink));
                 OnPropertyChanged(nameof(ProgressSummaryText));
                 OnPropertyChanged(nameof(ProgressPercent));
                 OnPropertyChanged(nameof(ProgressText));
@@ -212,6 +218,7 @@ public sealed class DownloadItemViewModel : ObservableObject
     public bool IsWaiting => Status is DownloadStatus.Queued or DownloadStatus.Paused or DownloadStatus.Canceled;
     public bool CanPause => Status is DownloadStatus.Queued or DownloadStatus.Probing or DownloadStatus.Downloading;
     public bool CanResume => Status is DownloadStatus.Paused or DownloadStatus.Failed or DownloadStatus.Canceled;
+    public bool CanRefreshLink => Status is DownloadStatus.Paused or DownloadStatus.Failed or DownloadStatus.Canceled or DownloadStatus.Queued;
 
     public long? TotalBytes
     {
@@ -350,6 +357,12 @@ public sealed class DownloadItemViewModel : ObservableObject
     public string SpeedOrDashText => IsActive ? FormatHelper.FormatSpeed(SpeedBytesPerSecond) : "—";
     public string EtaOrAddedText => IsActive ? $"{FormatHelper.FormatEta(_eta)} left" : AddedText;
 
+    public string? ErrorCode
+    {
+        get => _errorCode;
+        private set => SetProperty(ref _errorCode, value);
+    }
+
     public string? ErrorMessage
     {
         get => _errorMessage;
@@ -361,6 +374,85 @@ public sealed class DownloadItemViewModel : ObservableObject
             }
         }
     }
+
+    public string? WarningMessage
+    {
+        get => _warningMessage;
+        private set
+        {
+            if (SetProperty(ref _warningMessage, value))
+            {
+                OnPropertyChanged(nameof(HasWarning));
+            }
+        }
+    }
+
+    public bool HasWarning => !string.IsNullOrWhiteSpace(_warningMessage);
+
+    public string? ExpectedChecksum
+    {
+        get => _expectedChecksum;
+        private set
+        {
+            if (SetProperty(ref _expectedChecksum, value))
+            {
+                OnPropertyChanged(nameof(HasExpectedChecksum));
+                OnPropertyChanged(nameof(ChecksumBadgeText));
+            }
+        }
+    }
+
+    public bool HasExpectedChecksum => !string.IsNullOrWhiteSpace(_expectedChecksum);
+
+    public string? ComputedChecksum
+    {
+        get => _computedChecksum;
+        private set
+        {
+            if (SetProperty(ref _computedChecksum, value))
+            {
+                OnPropertyChanged(nameof(HasComputedChecksum));
+            }
+        }
+    }
+
+    public bool HasComputedChecksum => !string.IsNullOrWhiteSpace(_computedChecksum);
+
+    public ChecksumStatus ChecksumStatus
+    {
+        get => _checksumStatus;
+        private set
+        {
+            if (SetProperty(ref _checksumStatus, value))
+            {
+                OnPropertyChanged(nameof(ChecksumBadgeText));
+                OnPropertyChanged(nameof(ChecksumStatusKind));
+                OnPropertyChanged(nameof(HasChecksumStatus));
+            }
+        }
+    }
+
+    public bool HasChecksumStatus => _checksumStatus != ChecksumStatus.None;
+
+    public string ChecksumStatusKind => _checksumStatus switch
+    {
+        ChecksumStatus.Verified => "Verified",
+        ChecksumStatus.Mismatch or ChecksumStatus.Error or ChecksumStatus.FileMissing => "Mismatch",
+        ChecksumStatus.Verifying => "Verifying",
+        ChecksumStatus.Pending => "Pending",
+        _ => "None"
+    };
+
+    public string ChecksumBadgeText => _checksumStatus switch
+    {
+        ChecksumStatus.Verified => "Verified",
+        ChecksumStatus.Mismatch => "Mismatch",
+        ChecksumStatus.Verifying => "Verifying...",
+        ChecksumStatus.Pending => "Pending",
+        ChecksumStatus.FileMissing => "Missing",
+        ChecksumStatus.Error => "Error",
+        _ => "None"
+    };
 
     public string? LastWarning
     {
@@ -443,7 +535,12 @@ public sealed class DownloadItemViewModel : ObservableObject
         OnPropertyChanged(nameof(ProxyBadgeText));
         OnPropertyChanged(nameof(ProxyTooltip));
         OnPropertyChanged(nameof(SubtitleText));
+        ErrorCode = job.ErrorCode;
         ErrorMessage = job.ErrorMessage;
+        WarningMessage = job.WarningMessage;
+        ExpectedChecksum = job.ExpectedChecksum;
+        ComputedChecksum = job.ComputedChecksum;
+        ChecksumStatus = job.ChecksumStatus;
         CreatedUtc = job.CreatedUtc;
         Status = job.Status;
 
@@ -466,6 +563,10 @@ public sealed class DownloadItemViewModel : ObservableObject
         ActiveWorkers = snap.ActiveWorkers;
         Segments = snap.Segments;
         LastWarning = snap.LastWarning;
+        if (snap.State == DownloadEngineState.Completed && !string.IsNullOrWhiteSpace(snap.LastWarning))
+        {
+            WarningMessage = snap.LastWarning;
+        }
         if (snap.Metadata is not null)
         {
             SupportsRange = snap.Metadata.SupportsRange;

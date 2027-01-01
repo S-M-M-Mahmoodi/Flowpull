@@ -170,6 +170,9 @@ public partial class App : Application
 
         if (!smokeTest)
         {
+            _manager.LinkRefreshHandler = (req, ct) => _mainWindow.PromptLinkRefreshAsync(req, ct);
+            _manager.SiteCredentialsHandler = (ctx, ct) => _mainWindow.PromptSiteCredentialsAsync(ctx, ct);
+
             _ipcServer = new FlowpullIpcServer(HandleIpcRequestAsync);
             _ipcServer.Start();
 

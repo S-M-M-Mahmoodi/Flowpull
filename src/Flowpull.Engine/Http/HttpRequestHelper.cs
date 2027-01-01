@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 
 namespace Flowpull.Engine.Http;
 
@@ -19,7 +20,9 @@ internal static class HttpRequestHelper
         long? rangeEnd,
         IReadOnlyDictionary<string, string>? customHeaders,
         int maxRedirects,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        NetworkCredential? credentials = null,
+        bool preemptiveBasicAuth = true)
     {
         Uri currentUri = initialUri;
         bool dropSensitiveHeaders = false;
@@ -35,6 +38,7 @@ internal static class HttpRequestHelper
                     : new RangeHeaderValue(rangeStart.Value, null);
             }
 
+            bool hasAuthorizationHeader = false;
             if (customHeaders is not null)
             {
                 foreach (var (name, value) in customHeaders)
@@ -56,8 +60,20 @@ internal static class HttpRequestHelper
                         continue;
                     }
 
+                    if (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasAuthorizationHeader = true;
+                    }
+
                     request.Headers.TryAddWithoutValidation(name, value);
                 }
+            }
+
+            if (credentials is not null && preemptiveBasicAuth && !dropSensitiveHeaders && !hasAuthorizationHeader)
+            {
+                string rawCreds = $"{credentials.UserName}:{credentials.Password}";
+                string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawCreds));
+                request.Headers.Authorization = new AuthenticationHeaderValue("Basic", encoded);
             }
 
             var response = await client
@@ -81,7 +97,9 @@ internal static class HttpRequestHelper
             }
 
             Uri nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
-            if (!IsSameHostOrSubdomain(currentUri.Host, nextUri.Host))
+            bool schemeDowngrade = string.Equals(currentUri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+                                   string.Equals(nextUri.Scheme, "http", StringComparison.OrdinalIgnoreCase);
+            if (!IsSameHostOrSubdomain(currentUri.Host, nextUri.Host) || schemeDowngrade)
             {
                 dropSensitiveHeaders = true;
             }

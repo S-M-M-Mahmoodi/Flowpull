@@ -154,5 +154,11 @@ public partial class SettingsDialog : Window
     private void OpenReleases_Click(object sender, RoutedEventArgs e) =>
         _mainVm.OpenUpdateReleasePage();
 
+    private void ManageSiteLogins_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SiteLoginsDialog(_manager.Store) { Owner = this };
+        dlg.ShowDialog();
+    }
+
     private static string? EmptyToNull(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 }

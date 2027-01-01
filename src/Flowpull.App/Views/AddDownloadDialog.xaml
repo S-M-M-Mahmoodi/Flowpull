@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Add New Download"
         Width="560"
-        Height="580"
+        Height="640"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         PreviewKeyDown="Window_PreviewKeyDown"
@@ -71,7 +71,7 @@
                     </StackPanel>
                 </Grid>
 
-                <Border Style="{StaticResource CardStyle}" Padding="12" Margin="0,0,0,6">
+                <Border Style="{StaticResource CardStyle}" Padding="12" Margin="0,0,0,10">
                     <StackPanel>
                         <TextBlock Text="Proxy Override" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,8" />
                         <ComboBox x:Name="ProxyModeCombo" Style="{StaticResource DarkComboBoxStyle}" Margin="0,0,0,10" SelectionChanged="ProxyModeCombo_SelectionChanged">
@@ -92,13 +92,16 @@
                                 <ColumnDefinition Width="10" />
                                 <ColumnDefinition Width="96" />
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="ProxyHostTextBox" Grid.Row="0" Grid.Column="0" Style="{StaticResource DarkTextBoxStyle}" ToolTip="Host" />
-                            <TextBox x:Name="ProxyPortTextBox" Grid.Row="0" Grid.Column="2" Style="{StaticResource DarkTextBoxStyle}" Text="8080" ToolTip="Port" />
+                            <TextBox x:Name="ProxyHostTextBox" Grid.Row="0" Grid.Column="0" Style="{StaticResource DarkTextBoxStyle}" ToolTip="Host" TextChanged="ProxyField_TextChanged" />
+                            <TextBox x:Name="ProxyPortTextBox" Grid.Row="0" Grid.Column="2" Style="{StaticResource DarkTextBoxStyle}" Text="8080" ToolTip="Port" TextChanged="ProxyField_TextChanged" />
                             <TextBox x:Name="ProxyUserTextBox" Grid.Row="2" Grid.Column="0" Style="{StaticResource DarkTextBoxStyle}" ToolTip="Username (optional)" />
                             <PasswordBox x:Name="ProxyPassBox" Grid.Row="2" Grid.Column="2" Style="{StaticResource DarkPasswordBoxStyle}" ToolTip="Password (optional)" />
                         </Grid>
                     </StackPanel>
                 </Border>
+
+                <TextBlock Text="Expected Checksum (optional, SHA-256 or MD5)" Style="{StaticResource FieldLabelStyle}" />
+                <TextBox x:Name="ChecksumTextBox" Style="{StaticResource DarkTextBoxStyle}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" ToolTip="Paste a 64-char SHA-256 or 32-char MD5 hex hash (optional sha256: or md5: prefix)" />
             </StackPanel>
         </ScrollViewer>
 

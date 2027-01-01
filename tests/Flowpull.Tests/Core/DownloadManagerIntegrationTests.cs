@@ -531,6 +531,230 @@ public sealed class DownloadManagerIntegrationTests : IDisposable
         Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
     }
 
+    [Fact]
+    public async Task ExpectedChecksum_AutoVerifiesSha256AndFlagsMismatchWithoutDeletingFile()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(128 * 1024, seed: 307);
+        string expectedSha = TestPayloadGenerator.ComputeSha256Hex(payload);
+        string wrongSha = new string('f', 64);
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior { Payload = payload });
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store);
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var okJob = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/ok.bin"),
+            ExpectedChecksum = expectedSha,
+            StartImmediately = true
+        });
+        var okCompleted = await WaitForChecksumStatusAsync(manager, okJob.Id, ChecksumStatus.Verified, TimeSpan.FromSeconds(15));
+        Assert.Equal($"sha256:{expectedSha.ToLowerInvariant()}", okCompleted.ComputedChecksum);
+
+        var badJob = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/bad.bin"),
+            ExpectedChecksum = wrongSha,
+            StartImmediately = true
+        });
+        var badCompleted = await WaitForChecksumStatusAsync(manager, badJob.Id, ChecksumStatus.Mismatch, TimeSpan.FromSeconds(15));
+        Assert.True(File.Exists(badCompleted.DestinationPath));
+    }
+
+    [Fact]
+    public async Task RefreshDownloadLinkAsync_ResumesFromPartFileAndMatchesSha256()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(1024 * 1024, seed: 308);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        int expiredHits = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ETag = "\"v1\"",
+            WriteChunkSize = 16_384,
+            DelayBetweenChunksMs = 4,
+            PathResponseOverrides = (path, _) =>
+            {
+                if (path == "/old-signed.bin" && Interlocked.Increment(ref expiredHits) >= 2)
+                {
+                    return (403, null, null);
+                }
+
+                if (path == "/new-signed.bin")
+                {
+                    return (0, "\"v2\"", null);
+                }
+
+                return null;
+            }
+        });
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store, engineOverrides: new DownloadEngineOptions { MinSplitSizeBytes = 256 * 1024 });
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var job = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/old-signed.bin"),
+            MaxConnections = 3,
+            StartImmediately = true
+        });
+
+        var failed = await WaitForStatusAsync(manager, job.Id, DownloadStatus.Failed, TimeSpan.FromSeconds(15));
+        Assert.Equal(DownloadErrorCodes.LinkExpired, failed.ErrorCode);
+
+        await manager.RefreshDownloadLinkAsync(job.Id, server.GetFileUri("/new-signed.bin"), autoResume: true);
+        var completed = await WaitForStatusAsync(manager, job.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(server.GetFileUri("/new-signed.bin"), completed.Url);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+    }
+
+    [Fact]
+    public async Task SiteCredentialsHandler_SaveForSite_PersistsAndReusesLoginWithoutPromptingAgain()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(128 * 1024, seed: 309);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        int promptCount = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            RequiredBasicCredentials = ("demo", "pass99")
+        });
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store);
+        manager.SiteCredentialsHandler = (_, _) =>
+        {
+            Interlocked.Increment(ref promptCount);
+            return ValueTask.FromResult<CredentialsPromptResult?>(new CredentialsPromptResult("demo", "pass99", SaveForSite: true));
+        };
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var job1 = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/file1.bin"),
+            StartImmediately = true
+        });
+        var done1 = await WaitForStatusAsync(manager, job1.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(done1.DestinationPath));
+        Assert.Equal(1, promptCount);
+
+        var job2 = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/file2.bin"),
+            StartImmediately = true
+        });
+        var done2 = await WaitForStatusAsync(manager, job2.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(done2.DestinationPath));
+        Assert.Equal(1, promptCount);
+    }
+
+    [Fact]
+    public async Task LinkRefreshHandler_PersistsRefreshedUrlMd5VerifyAndWarningMessage()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(1024 * 1024, seed: 310);
+        string expectedSha = TestPayloadGenerator.ComputeSha256Hex(payload);
+        string expectedMd5 = Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(payload));
+        int expiredHits = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ETag = "\"v1\"",
+            WriteChunkSize = 16_384,
+            DelayBetweenChunksMs = 4,
+            PathResponseOverrides = (path, _) =>
+            {
+                if (path == "/auto-old.bin" && Interlocked.Increment(ref expiredHits) >= 2)
+                {
+                    return (410, null, null);
+                }
+
+                if (path == "/auto-new.bin")
+                {
+                    return (0, "\"v2\"", null);
+                }
+
+                return null;
+            }
+        });
+
+        await using var warnServer = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = System.Text.Encoding.UTF8.GetBytes("access denied: temporary block"),
+            SupportsRange = false,
+            ContentType = "text/plain"
+        });
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store, engineOverrides: new DownloadEngineOptions { MinSplitSizeBytes = 256 * 1024 });
+        int refreshCount = 0;
+        manager.LinkRefreshHandler = (_, _) =>
+        {
+            Interlocked.Increment(ref refreshCount);
+            return ValueTask.FromResult<LinkRefreshResult?>(new LinkRefreshResult(server.GetFileUri("/auto-new.bin")));
+        };
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        // 1. Automatic LinkRefreshHandler persists refreshed URL in SQLite and matches SHA-256.
+        var job = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/auto-old.bin"),
+            MaxConnections = 3,
+            StartImmediately = true
+        });
+        var completed = await WaitForStatusAsync(manager, job.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(1, refreshCount);
+        Assert.Equal(server.GetFileUri("/auto-new.bin"), completed.Url);
+        Assert.Equal(expectedSha, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+
+        // 2. Manual MD5 verification on completed download returns Verified.
+        var md5Check = await manager.VerifyDownloadChecksumAsync(job.Id, $"md5:{expectedMd5}");
+        Assert.Equal(ChecksumStatus.Verified, md5Check.Status);
+        Assert.Equal($"md5:{expectedMd5}", md5Check.ComputedChecksum);
+
+        // 3. Clearing expected checksum resets ComputedChecksum and ChecksumStatus.
+        await manager.UpdateExpectedChecksumAsync(job.Id, null);
+        var cleared = await manager.GetJobAsync(job.Id);
+        Assert.Null(cleared!.ExpectedChecksum);
+        Assert.Null(cleared.ComputedChecksum);
+        Assert.Equal(ChecksumStatus.None, cleared.ChecksumStatus);
+
+        // 4. Extensionless short text/plain error payload completes with persisted WarningMessage.
+        var warnJob = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = warnServer.GetFileUri("/download/99"),
+            StartImmediately = true
+        });
+        var warnDone = await WaitForStatusAsync(manager, warnJob.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.False(string.IsNullOrWhiteSpace(warnDone.WarningMessage));
+    }
+
+    private static async Task<DownloadJob> WaitForChecksumStatusAsync(
+        DownloadManager manager,
+        Guid jobId,
+        ChecksumStatus expected,
+        TimeSpan timeout)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var job = await manager.GetJobAsync(jobId);
+            if (job is not null && job.ChecksumStatus == expected)
+            {
+                return job;
+            }
+
+            await Task.Delay(50);
+        }
+
+        var last = await manager.GetJobAsync(jobId);
+        throw new TimeoutException($"Timed out waiting for checksum status {expected}. Last: {last?.ChecksumStatus}");
+    }
+
     private sealed class MutableUtcTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;

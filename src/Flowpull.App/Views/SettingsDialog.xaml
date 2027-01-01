@@ -33,10 +33,11 @@
 
                     <CheckBox x:Name="ShowAddOnBrowserCaptureCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Show 'Add New Download' dialog when capturing links from browser" Margin="0,0,0,10" />
                     <CheckBox x:Name="AutoResumeCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Automatically resume interrupted downloads on startup" Margin="0,0,0,10" />
-                    <CheckBox x:Name="ShowProgressCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Show IDM-style progress dialog when a download starts" Margin="0,0,0,10" />
+                    <CheckBox x:Name="ShowProgressCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Show floating progress window when a download starts" Margin="0,0,0,10" />
                     <CheckBox x:Name="StartMinimizedCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Start minimized to system tray" Margin="0,0,0,10" />
                     <CheckBox x:Name="CloseToTrayCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Minimize to tray instead of exiting on close" Margin="0,0,0,10" />
-                    <CheckBox x:Name="AutoStartCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Start Flowpull automatically with Windows" />
+                    <CheckBox x:Name="AutoStartCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Start Flowpull automatically with Windows" Margin="0,0,0,14" />
+                    <Button Content="Manage Site Logins..." Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Left" Click="ManageSiteLogins_Click" />
                 </StackPanel>
             </TabItem>
 

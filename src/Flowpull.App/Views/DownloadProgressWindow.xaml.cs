@@ -30,6 +30,8 @@ public partial class DownloadProgressWindow : Window
     {
         if (e.PropertyName is nameof(DownloadItemViewModel.Status)
             or nameof(DownloadItemViewModel.LastWarning)
+            or nameof(DownloadItemViewModel.WarningMessage)
+            or nameof(DownloadItemViewModel.ChecksumStatus)
             or nameof(DownloadItemViewModel.ErrorMessage)
             or nameof(DownloadItemViewModel.ProgressText))
         {
@@ -48,10 +50,30 @@ public partial class DownloadProgressWindow : Window
             OpenFileButton.Visibility = Visibility.Visible;
             PauseResumeButton.Visibility = Visibility.Collapsed;
             CancelButton.Content = "Close";
-            NoticeText.Text = "Download completed successfully.";
-            NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "SuccessBrush");
+            if (_item.ChecksumStatus == ChecksumStatus.Mismatch)
+            {
+                NoticeText.Text = "Checksum mismatch! The downloaded file does not match the expected hash.";
+                NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "DangerBrush");
+            }
+            else if (_item.HasWarning)
+            {
+                NoticeText.Text = _item.WarningMessage!;
+                NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "WarningBrush");
+            }
+            else if (_item.ChecksumStatus == ChecksumStatus.Verified)
+            {
+                NoticeText.Text = "Download completed and checksum verified.";
+                NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "SuccessBrush");
+            }
+            else
+            {
+                NoticeText.Text = "Download completed successfully.";
+                NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "SuccessBrush");
+            }
 
-            if (CloseOnCompleteCheck.IsChecked == true)
+            if (CloseOnCompleteCheck.IsChecked == true &&
+                !_item.HasWarning &&
+                _item.ChecksumStatus != ChecksumStatus.Mismatch)
             {
                 Close();
             }
@@ -73,6 +95,42 @@ public partial class DownloadProgressWindow : Window
             CancelButton.Content = "Cancel";
             NoticeText.Text = _item.LastWarning ?? string.Empty;
             NoticeText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "WarningBrush");
+        }
+
+        UpdateChecksumPillStyle();
+    }
+
+    private void UpdateChecksumPillStyle()
+    {
+        if (ChecksumPill is null || ChecksumPillText is null)
+        {
+            return;
+        }
+
+        switch (_item.ChecksumStatus)
+        {
+            case ChecksumStatus.Verified:
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "SuccessSoftBrush");
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "SuccessBrush");
+                ChecksumPillText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "SuccessBrush");
+                break;
+            case ChecksumStatus.Mismatch:
+            case ChecksumStatus.Error:
+            case ChecksumStatus.FileMissing:
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "DangerSoftBrush");
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "DangerBrush");
+                ChecksumPillText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "DangerBrush");
+                break;
+            case ChecksumStatus.Verifying:
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "InfoSoftBrush");
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "InfoBrush");
+                ChecksumPillText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "InfoBrush");
+                break;
+            default:
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "CardElevatedBrush");
+                ChecksumPill.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "BorderSubtleBrush");
+                ChecksumPillText.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                break;
         }
     }
 

@@ -33,7 +33,11 @@ public sealed record DownloadJob(
     DateTimeOffset? CompletedUtc,
     int SortOrder,
     PauseReason PauseReason = PauseReason.None,
-    bool FileNameUserSpecified = false)
+    bool FileNameUserSpecified = false,
+    string? ExpectedChecksum = null,
+    string? ComputedChecksum = null,
+    ChecksumStatus ChecksumStatus = ChecksumStatus.None,
+    string? WarningMessage = null)
 {
     public ResourceMetadata? ToKnownMetadata()
     {

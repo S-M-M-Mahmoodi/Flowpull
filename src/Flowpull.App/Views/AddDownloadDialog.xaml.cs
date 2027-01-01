@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -6,6 +7,7 @@ using Flowpull.App.Services;
 using Flowpull.Core;
 using Flowpull.Core.Models;
 using Flowpull.Core.Proxy;
+using Flowpull.Core.Verification;
 using Flowpull.Engine.Models;
 using Microsoft.Win32;
 
@@ -205,6 +207,13 @@ public partial class AddDownloadDialog : Window
             return;
         }
 
+        // Read UI proxy controls on the UI thread before spawning background probe.
+        if (!TryBuildManualProxyOverride(out ProxyConfig? manualProxyOverride, out _))
+        {
+            ServerInfoText.Text = string.Empty;
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         _probeCts = cts;
         var token = cts.Token;
@@ -226,11 +235,22 @@ public partial class AddDownloadDialog : Window
                     }
                 });
 
-                var resolvedProxy = ProxyRuleMatcher.Resolve(uri, _rules, _settings.DefaultProxy).Proxy;
-                var meta = await _manager.Engine.ProbeMetadataAsync(
+                var resolvedProxy = ProxyRuleMatcher.Resolve(uri, _rules, _settings.DefaultProxy, manualProxyOverride).Proxy;
+                NetworkCredential? credentials = null;
+                if (_prefill?.Headers is null || !_prefill.Headers.Keys.Any(k => k.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var login = await _manager.FindMatchingSiteLoginAsync(uri, token).ConfigureAwait(false);
+                    if (login is not null)
+                    {
+                        credentials = new NetworkCredential(login.Username, login.Password);
+                    }
+                }
+
+                var probeResult = await _manager.Engine.ProbeMetadataDetailedAsync(
                     uri,
                     resolvedProxy,
                     _prefill?.Headers,
+                    credentials,
                     TimeSpan.FromSeconds(8),
                     token).ConfigureAwait(false);
 
@@ -246,6 +266,15 @@ public partial class AddDownloadDialog : Window
                         return;
                     }
 
+                    if (probeResult.StatusCode == 401)
+                    {
+                        ServerInfoText.Text = string.IsNullOrWhiteSpace(probeResult.Realm)
+                            ? "Authentication required (HTTP 401)"
+                            : $"Authentication required (HTTP 401 · {probeResult.Realm})";
+                        return;
+                    }
+
+                    var meta = probeResult.Metadata;
                     if (meta is null)
                     {
                         ServerInfoText.Text = string.Empty;
@@ -311,6 +340,50 @@ public partial class AddDownloadDialog : Window
 
         string tag = (ProxyModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Auto";
         ProxyFieldsGrid.IsEnabled = tag is "Http" or "Socks5";
+
+        if (_isLoaded)
+        {
+            UpdateMatchedRulePreview();
+            ScheduleServerProbe(immediate: false);
+        }
+    }
+
+    private void ProxyField_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isLoaded && ProxyFieldsGrid.IsEnabled)
+        {
+            UpdateMatchedRulePreview();
+            ScheduleServerProbe(immediate: false);
+        }
+    }
+
+    private bool TryBuildManualProxyOverride(out ProxyConfig? proxyOverride, out string? errorMessage)
+    {
+        proxyOverride = null;
+        errorMessage = null;
+        string tag = (ProxyModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Auto";
+        if (tag == "Auto")
+        {
+            return true;
+        }
+
+        try
+        {
+            proxyOverride = tag switch
+            {
+                "Direct" => ProxyConfig.Direct,
+                "System" => ProxyConfig.System,
+                "Http" => ProxyConfig.Http(ProxyHostTextBox.Text.Trim(), int.Parse(ProxyPortTextBox.Text.Trim()), EmptyToNull(ProxyUserTextBox.Text), EmptyToNull(ProxyPassBox.Password)),
+                "Socks5" => ProxyConfig.Socks5(ProxyHostTextBox.Text.Trim(), int.Parse(ProxyPortTextBox.Text.Trim()), EmptyToNull(ProxyUserTextBox.Text), EmptyToNull(ProxyPassBox.Password)),
+                _ => null
+            };
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            return false;
+        }
     }
 
     private void UpdateMatchedRulePreview()
@@ -326,10 +399,18 @@ public partial class AddDownloadDialog : Window
             return;
         }
 
-        var res = ProxyRuleMatcher.Resolve(uri, _rules, _settings.DefaultProxy);
-        string text = res.MatchedRule is not null
-            ? $"Auto-proxy rule matched: \"{res.MatchedRule.Name}\" → {FormatHelper.FormatProxyBadge(res.Proxy)}"
-            : $"Proxy: {FormatHelper.FormatProxyBadge(res.Proxy)} (default)";
+        ProxyConfig? manualOverride = null;
+        if (TryBuildManualProxyOverride(out var parsedOverride, out _))
+        {
+            manualOverride = parsedOverride;
+        }
+
+        var res = ProxyRuleMatcher.Resolve(uri, _rules, _settings.DefaultProxy, manualOverride);
+        string text = res.IsManualOverride
+            ? $"Proxy: {FormatHelper.FormatProxyBadge(res.Proxy)} (manual override)"
+            : (res.MatchedRule is not null
+                ? $"Auto-proxy rule matched: \"{res.MatchedRule.Name}\" → {FormatHelper.FormatProxyBadge(res.Proxy)}"
+                : $"Proxy: {FormatHelper.FormatProxyBadge(res.Proxy)} (default)");
         if (_prefill?.Headers is { Count: > 0 })
         {
             text += " · Browser headers attached";
@@ -386,22 +467,17 @@ public partial class AddDownloadDialog : Window
             return;
         }
 
-        ProxyConfig? proxyOverride = null;
-        string tag = (ProxyModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Auto";
-        try
+        if (!TryBuildManualProxyOverride(out ProxyConfig? proxyOverride, out string? proxyError))
         {
-            proxyOverride = tag switch
-            {
-                "Direct" => ProxyConfig.Direct,
-                "System" => ProxyConfig.System,
-                "Http" => ProxyConfig.Http(ProxyHostTextBox.Text.Trim(), int.Parse(ProxyPortTextBox.Text.Trim()), EmptyToNull(ProxyUserTextBox.Text), EmptyToNull(ProxyPassBox.Password)),
-                "Socks5" => ProxyConfig.Socks5(ProxyHostTextBox.Text.Trim(), int.Parse(ProxyPortTextBox.Text.Trim()), EmptyToNull(ProxyUserTextBox.Text), EmptyToNull(ProxyPassBox.Password)),
-                _ => null
-            };
+            ErrorText.Text = $"Invalid proxy configuration: {proxyError}";
+            return;
         }
-        catch (Exception ex)
+
+        string? expectedChecksum = EmptyToNull(ChecksumTextBox.Text);
+        if (expectedChecksum is not null &&
+            !ChecksumVerifier.TryParseExpectedChecksum(expectedChecksum, out _, out expectedChecksum, out _, out string? checksumError))
         {
-            ErrorText.Text = $"Invalid proxy configuration: {ex.Message}";
+            ErrorText.Text = checksumError ?? "Invalid checksum format.";
             return;
         }
 
@@ -424,6 +500,7 @@ public partial class AddDownloadDialog : Window
                     : null,
                 MaxConnections = maxConns,
                 PerDownloadRateLimitBytesPerSecond = kbLimit * 1024,
+                ExpectedChecksum = expectedChecksum,
                 StartImmediately = startImmediately
             }).ConfigureAwait(true);
 

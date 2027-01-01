@@ -8,7 +8,11 @@ namespace Flowpull.Engine.Http;
 /// </summary>
 internal static class WorkerHttpClientFactory
 {
-    public static HttpClient CreateClient(DownloadRequest request)
+    public static HttpClient CreateClient(
+        DownloadRequest request,
+        Uri? targetUri = null,
+        NetworkCredential? credentials = null,
+        bool useCredentialCache = false)
     {
         var handler = new SocketsHttpHandler
         {
@@ -23,6 +27,17 @@ internal static class WorkerHttpClientFactory
         };
 
         ConfigureProxy(handler, request.Proxy);
+
+        if (useCredentialCache && credentials is not null && targetUri is not null)
+        {
+            var authority = new Uri(targetUri.GetLeftPart(UriPartial.Authority));
+            var cache = new CredentialCache
+            {
+                { authority, "Basic", credentials },
+                { authority, "Digest", credentials }
+            };
+            handler.Credentials = cache;
+        }
 
         return new HttpClient(handler, disposeHandler: true)
         {

@@ -59,6 +59,7 @@ public sealed class DownloadEngine
 
         var coordinator = new SegmentCoordinator();
         bool isResuming = request.ResumeSegments is { Count: > 0 } && request.KnownMetadata is not null;
+        using var transferCtx = new ActiveTransferContext(request);
 
         EmitProgress(progress, request.Id, DownloadEngineState.Probing, request.KnownMetadata?.TotalLength, 0, 0, 0, adaptive.TargetConnections, [], request.KnownMetadata);
 
@@ -129,6 +130,7 @@ public sealed class DownloadEngine
 
                     var probeOutcome = await ProbeForSlotAsync(
                     request,
+                    transferCtx,
                     initialSlot.Position,
                     initialSlot.End >= 0 ? initialSlot.End : null,
                     request.KnownMetadata,
@@ -162,6 +164,7 @@ public sealed class DownloadEngine
             {
                 var probeOutcome = await ProbeForSlotAsync(
                     request,
+                    transferCtx,
                     rangeStart: 0,
                     rangeEnd: null,
                     baseline: null,
@@ -207,8 +210,8 @@ public sealed class DownloadEngine
                 File.Move(tempPath, request.DestinationPath, overwrite: true);
                 var cps = coordinator.SnapshotCheckpoints();
                 await SafeCheckpointAsync(request, coordinator, metadata, CancellationToken.None).ConfigureAwait(false);
-                EmitProgress(progress, request.Id, DownloadEngineState.Completed, 0, 0, 0, 0, 0, cps, metadata);
-                return new DownloadResult(true, request.DestinationPath, 0, metadata, null, null, cps);
+                EmitProgress(progress, request.Id, DownloadEngineState.Completed, 0, 0, 0, 0, 0, cps, metadata, Volatile.Read(ref lastWarning));
+                return new DownloadResult(true, request.DestinationPath, 0, metadata, null, null, cps, Volatile.Read(ref lastWarning));
             }
 
             // Phase B: Open .flowpart handle and run worker #0 + adaptive work-stealing pool.
@@ -240,6 +243,7 @@ public sealed class DownloadEngine
                     await RunProbeWorkerAsync(
                         workerId: 0,
                         request,
+                        transferCtx,
                         fileHandle,
                         metadata,
                         coordinator,
@@ -301,6 +305,7 @@ public sealed class DownloadEngine
                                 await RunSegmentWorkerAsync(
                                     workerId,
                                     request,
+                                    transferCtx,
                                     fileHandle,
                                     metadata,
                                     coordinator,
@@ -391,6 +396,7 @@ public sealed class DownloadEngine
                                 await RunSegmentWorkerAsync(
                                     workerId,
                                     request,
+                                    transferCtx,
                                     fileHandle,
                                     metadata,
                                     coordinator,
@@ -441,28 +447,30 @@ public sealed class DownloadEngine
                 await Task.WhenAll(snapshotTasks).ConfigureAwait(false);
             }
 
+            metadata = transferCtx.GetEffectiveMetadata(metadata);
             await SafeCheckpointAsync(request, coordinator, metadata, CancellationToken.None).ConfigureAwait(false);
 
             var finalCheckpoints = coordinator.SnapshotCheckpoints();
             long bytesWritten = coordinator.GetDownloadedBytes();
+            string? finalWarning = Volatile.Read(ref lastWarning);
 
             if (cancellationToken.IsCancellationRequested && fatalErrorCode is null)
             {
-                EmitProgress(progress, request.Id, DownloadEngineState.Canceled, metadata.TotalLength, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata);
-                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.Canceled, "Download canceled.", finalCheckpoints);
+                EmitProgress(progress, request.Id, DownloadEngineState.Canceled, metadata.TotalLength, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata, finalWarning);
+                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.Canceled, "Download canceled.", finalCheckpoints, finalWarning);
             }
 
             if (fatalErrorCode is not null)
             {
                 EmitProgress(progress, request.Id, DownloadEngineState.Failed, metadata.TotalLength, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata, fatalErrorMessage);
-                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, fatalErrorCode, fatalErrorMessage, finalCheckpoints);
+                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, fatalErrorCode, fatalErrorMessage, finalCheckpoints, finalWarning);
             }
 
             if (!coordinator.AreAllSegmentsCompleted())
             {
                 const string msg = "Download ended with incomplete segments.";
                 EmitProgress(progress, request.Id, DownloadEngineState.Failed, metadata.TotalLength, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata, msg);
-                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.MaxRetriesExceeded, msg, finalCheckpoints);
+                return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.MaxRetriesExceeded, msg, finalCheckpoints, finalWarning);
             }
 
             if (metadata.TotalLength.HasValue)
@@ -470,14 +478,14 @@ public sealed class DownloadEngine
                 if (!coordinator.VerifyContiguousCoverage(metadata.TotalLength.Value))
                 {
                     const string msg = "Segment coverage verification failed (gap or overlap detected).";
-                    return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.CorruptPayloadDetected, msg, finalCheckpoints);
+                    return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.CorruptPayloadDetected, msg, finalCheckpoints, finalWarning);
                 }
 
                 long diskLength = RandomAccess.GetLength(fileHandle);
                 if (diskLength != metadata.TotalLength.Value)
                 {
                     string msg = $"Temp file length mismatch: expected {metadata.TotalLength.Value}, actual {diskLength}.";
-                    return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.CorruptPayloadDetected, msg, finalCheckpoints);
+                    return new DownloadResult(false, request.DestinationPath, bytesWritten, metadata, DownloadErrorCodes.CorruptPayloadDetected, msg, finalCheckpoints, finalWarning);
                 }
 
                 bytesWritten = diskLength;
@@ -491,8 +499,8 @@ public sealed class DownloadEngine
             fileHandle.Dispose();
 
             File.Move(tempPath, request.DestinationPath, overwrite: true);
-            EmitProgress(progress, request.Id, DownloadEngineState.Completed, metadata.TotalLength ?? bytesWritten, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata);
-            return new DownloadResult(true, request.DestinationPath, bytesWritten, metadata, null, null, finalCheckpoints);
+            EmitProgress(progress, request.Id, DownloadEngineState.Completed, metadata.TotalLength ?? bytesWritten, bytesWritten, 0, 0, adaptive.TargetConnections, finalCheckpoints, metadata, finalWarning);
+            return new DownloadResult(true, request.DestinationPath, bytesWritten, metadata, null, null, finalCheckpoints, finalWarning);
         }
         catch (OperationCanceledException)
         {
@@ -555,6 +563,23 @@ public sealed class DownloadEngine
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
+        var detailed = await ProbeMetadataDetailedAsync(url, proxy, headers, credentials: null, timeout, cancellationToken)
+            .ConfigureAwait(false);
+        return detailed.Metadata;
+    }
+
+    /// <summary>
+    /// Performs a lightweight single-GET metadata probe (<c>Range: bytes=0-0</c>) returning HTTP status
+    /// and authentication challenge metadata alongside any discovered <see cref="ResourceMetadata"/>.
+    /// </summary>
+    public async Task<ProbeMetadataResult> ProbeMetadataDetailedAsync(
+        Uri url,
+        ProxyConfig? proxy = null,
+        IReadOnlyDictionary<string, string>? headers = null,
+        NetworkCredential? credentials = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(url);
         var effectiveProxy = proxy ?? ProxyConfig.Direct;
         TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(10);
@@ -564,6 +589,7 @@ public sealed class DownloadEngine
             Url = url,
             DestinationPath = Path.Combine(Path.GetTempPath(), "flowpull_probe.tmp"),
             Headers = headers,
+            Credentials = credentials,
             Proxy = effectiveProxy,
             ConnectTimeout = effectiveTimeout
         };
@@ -579,13 +605,23 @@ public sealed class DownloadEngine
             rangeEnd: 0,
             customHeaders: headers,
             maxRedirects: probeRequest.MaxRedirects,
-            cancellationToken: cts.Token).ConfigureAwait(false);
+            cancellationToken: cts.Token,
+            credentials: credentials,
+            preemptiveBasicAuth: true).ConfigureAwait(false);
 
         using (response)
         {
+            int statusCode = (int)response.StatusCode;
+            if (response.StatusCode == HttpStatusCode.Unauthorized ||
+                (response.StatusCode == HttpStatusCode.Forbidden && response.Headers.WwwAuthenticate.Count > 0))
+            {
+                var (scheme, realm) = ResponseValidator.ParseAuthChallenge(response);
+                return new ProbeMetadataResult(null, statusCode, scheme, realm);
+            }
+
             if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.PartialContent)
             {
-                return null;
+                return new ProbeMetadataResult(null, statusCode);
             }
 
             bool supportsRange = false;
@@ -605,7 +641,7 @@ public sealed class DownloadEngine
                 totalLength = response.Content.Headers.ContentLength;
             }
 
-            return new ResourceMetadata(
+            var meta = new ResourceMetadata(
                 finalUri,
                 totalLength,
                 supportsRange,
@@ -613,6 +649,8 @@ public sealed class DownloadEngine
                 response.Content.Headers.LastModified,
                 response.Content.Headers.ContentType?.MediaType,
                 ResponseValidator.ExtractFileName(response, finalUri));
+
+            return new ProbeMetadataResult(meta, statusCode);
         }
     }
 
@@ -640,6 +678,7 @@ public sealed class DownloadEngine
 
     private async Task<ProbeOutcome> ProbeForSlotAsync(
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         long rangeStart,
         long? rangeEnd,
         ResourceMetadata? baseline,
@@ -647,13 +686,11 @@ public sealed class DownloadEngine
         Action<string> setWarning,
         CancellationToken cancellationToken)
     {
-        Uri currentUrl = request.Url;
         bool useRangeHeader = true;
         int maxAttempts = Math.Max(1, request.MaxRetriesPerSegment);
         string? lastErrorCode = DownloadErrorCodes.HttpError;
         string? lastErrorMessage = "Probe failed.";
         ResourceMetadata? lastMetadata = baseline;
-        int linkRefreshCount = 0;
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
@@ -664,17 +701,25 @@ public sealed class DownloadEngine
             Stream? stream = null;
             byte[]? buffer = null;
 
+            var snap = transferCtx.Snapshot();
             try
             {
-                client = WorkerHttpClientFactory.CreateClient(request);
+                client = WorkerHttpClientFactory.CreateClient(
+                    request,
+                    snap.Url,
+                    snap.Credentials,
+                    useCredentialCache: snap.UseDigestHandshake);
+
                 var sendResult = await HttpRequestHelper.SendWithRedirectsAsync(
                     client,
-                    currentUrl,
+                    snap.Url,
                     useRangeHeader ? rangeStart : null,
                     useRangeHeader ? rangeEnd : null,
-                    request.Headers,
+                    snap.Headers,
                     request.MaxRedirects,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    credentials: snap.Credentials,
+                    preemptiveBasicAuth: !snap.UseDigestHandshake).ConfigureAwait(false);
 
                 response = sendResult.Response;
                 Uri finalUri = sendResult.FinalUri;
@@ -716,19 +761,26 @@ public sealed class DownloadEngine
                     continue;
                 }
 
-                // Future hook for Link Refresh on 401/403/410 expired signed URLs.
-                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone &&
-                    request.OnLinkRefreshRequestedAsync is not null &&
-                    linkRefreshCount < 2)
+                // Handle HTTP authentication challenges (401 / 403+WWW-Authenticate) and expired links (403/410).
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
                 {
-                    linkRefreshCount++;
-                    Uri? refreshed = await request.OnLinkRefreshRequestedAsync(currentUrl, (int)response.StatusCode, cancellationToken).ConfigureAwait(false);
-                    if (refreshed is not null)
+                    int statusCode = (int)response.StatusCode;
+                    var recovery = await transferCtx
+                        .TryRecoverAsync(response, snap.Generation, isSecondaryWorker: false, cancellationToken)
+                        .ConfigureAwait(false);
+                    DisposeProbeResources(ref stream, ref response, ref client, ref buffer);
+
+                    if (recovery.ShouldRetry)
                     {
-                        currentUrl = refreshed;
-                        DisposeProbeResources(ref stream, ref response, ref client, ref buffer);
+                        // Recovery does not burn segment retry budget.
+                        attempt = Math.Max(0, attempt - 1);
                         continue;
                     }
+
+                    return ProbeOutcome.Failure(
+                        recovery.FatalErrorCode ?? DownloadErrorCodes.HttpError,
+                        recovery.FatalErrorMessage ?? $"Unexpected HTTP status {statusCode}.",
+                        lastMetadata);
                 }
 
                 if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
@@ -748,15 +800,21 @@ public sealed class DownloadEngine
                 }
 
                 // If resuming, validate validators & Content-Range before reading bytes.
-                if (baseline is not null)
+                bool allowValidatorChange = transferCtx.AllowValidatorChange;
+                ResourceMetadata? effectiveBaseline = transferCtx.GetEffectiveMetadata(baseline);
+                if (effectiveBaseline is not null)
                 {
-                    var headerCheck = ResponseValidator.ValidateResumeProbeHeaders(response, rangeStart, baseline);
+                    var headerCheck = ResponseValidator.ValidateResumeProbeHeaders(
+                        response,
+                        rangeStart,
+                        effectiveBaseline,
+                        allowValidatorChange);
                     if (!headerCheck.IsValid)
                     {
                         DisposeProbeResources(ref stream, ref response, ref client, ref buffer);
                         if (headerCheck.IsFatal)
                         {
-                            return ProbeOutcome.Failure(headerCheck.ErrorCode!, headerCheck.Reason!, baseline);
+                            return ProbeOutcome.Failure(headerCheck.ErrorCode!, headerCheck.Reason!, effectiveBaseline);
                         }
 
                         lastErrorCode = headerCheck.ErrorCode;
@@ -795,14 +853,37 @@ public sealed class DownloadEngine
                     supportsRange = false;
                 }
 
-                var candidateMetadata = baseline ?? new ResourceMetadata(
-                    finalUri,
-                    totalLength,
-                    supportsRange,
-                    ResponseValidator.GetETag(response),
-                    response.Content.Headers.LastModified,
-                    response.Content.Headers.ContentType?.MediaType,
-                    ResponseValidator.ExtractFileName(response, finalUri));
+                ResourceMetadata candidateMetadata;
+                if (effectiveBaseline is null)
+                {
+                    candidateMetadata = new ResourceMetadata(
+                        finalUri,
+                        totalLength,
+                        supportsRange,
+                        ResponseValidator.GetETag(response),
+                        response.Content.Headers.LastModified,
+                        response.Content.Headers.ContentType?.MediaType,
+                        ResponseValidator.ExtractFileName(response, finalUri));
+                    if (allowValidatorChange)
+                    {
+                        transferCtx.AdoptRefreshedMetadata(candidateMetadata);
+                    }
+                }
+                else if (allowValidatorChange ||
+                         (string.IsNullOrWhiteSpace(effectiveBaseline.ETag) && !effectiveBaseline.LastModified.HasValue))
+                {
+                    candidateMetadata = effectiveBaseline with
+                    {
+                        FinalUrl = finalUri,
+                        ETag = ResponseValidator.GetETag(response),
+                        LastModified = response.Content.Headers.LastModified
+                    };
+                    transferCtx.AdoptRefreshedMetadata(candidateMetadata);
+                }
+                else
+                {
+                    candidateMetadata = effectiveBaseline;
+                }
 
                 lastMetadata = candidateMetadata;
 
@@ -839,7 +920,7 @@ public sealed class DownloadEngine
                     reachedEof,
                     rangeStart,
                     response.Content.Headers.ContentType?.MediaType,
-                    baseline,
+                    effectiveBaseline,
                     finalUri,
                     candidateMetadata.TotalLength);
 
@@ -858,6 +939,11 @@ public sealed class DownloadEngine
                     }
 
                     return ProbeOutcome.Failure(lastErrorCode!, lastErrorMessage!, lastMetadata);
+                }
+
+                if (!string.IsNullOrWhiteSpace(payloadCheck.Warning))
+                {
+                    setWarning(payloadCheck.Warning);
                 }
 
                 return ProbeOutcome.Success(client, response, stream, buffer, bytesRead, reachedEof, candidateMetadata);
@@ -891,6 +977,7 @@ public sealed class DownloadEngine
     private async Task RunProbeWorkerAsync(
         int workerId,
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         SafeFileHandle fileHandle,
         ResourceMetadata metadata,
         SegmentCoordinator coordinator,
@@ -974,10 +1061,19 @@ public sealed class DownloadEngine
         }
         catch (Exception ex)
         {
-            setWarning($"Worker #{workerId} interrupted: {ex.Message}");
-            if (ex is TimeoutException)
+            string classified = ClassifyExceptionErrorCode(ex);
+            if (classified is DownloadErrorCodes.DiskFull or DownloadErrorCodes.AccessDenied or DownloadErrorCodes.InvalidPath)
             {
-                adaptive.ReportStall(1);
+                setFatalError(classified, ex.Message);
+                await linkedCts.CancelAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                setWarning($"Worker #{workerId} interrupted: {ex.Message}");
+                if (ex is TimeoutException)
+                {
+                    adaptive.ReportStall(1);
+                }
             }
         }
         finally
@@ -996,6 +1092,7 @@ public sealed class DownloadEngine
             await WorkerLoopAsync(
                 workerId,
                 request,
+                transferCtx,
                 fileHandle,
                 metadata,
                 coordinator,
@@ -1011,6 +1108,7 @@ public sealed class DownloadEngine
             // Non-ranged download dropped mid-stream; retry cleanly from offset 0.
             await RetrySingleStreamLoopAsync(
                 request,
+                transferCtx,
                 fileHandle,
                 metadata,
                 coordinator,
@@ -1025,6 +1123,7 @@ public sealed class DownloadEngine
     private async Task RunSegmentWorkerAsync(
         int workerId,
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         SafeFileHandle fileHandle,
         ResourceMetadata metadata,
         SegmentCoordinator coordinator,
@@ -1039,6 +1138,7 @@ public sealed class DownloadEngine
         await ProcessSingleSlotAsync(
             workerId,
             request,
+            transferCtx,
             fileHandle,
             metadata,
             coordinator,
@@ -1052,6 +1152,7 @@ public sealed class DownloadEngine
         await WorkerLoopAsync(
             workerId,
             request,
+            transferCtx,
             fileHandle,
             metadata,
             coordinator,
@@ -1066,6 +1167,7 @@ public sealed class DownloadEngine
     private async Task WorkerLoopAsync(
         int workerId,
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         SafeFileHandle fileHandle,
         ResourceMetadata metadata,
         SegmentCoordinator coordinator,
@@ -1091,6 +1193,7 @@ public sealed class DownloadEngine
             await ProcessSingleSlotAsync(
                 workerId,
                 request,
+                transferCtx,
                 fileHandle,
                 metadata,
                 coordinator,
@@ -1106,6 +1209,7 @@ public sealed class DownloadEngine
     private async Task ProcessSingleSlotAsync(
         int workerId,
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         SafeFileHandle fileHandle,
         ResourceMetadata metadata,
         SegmentCoordinator coordinator,
@@ -1139,19 +1243,31 @@ public sealed class DownloadEngine
                 Stream? stream = null;
                 byte[]? buffer = null;
 
+                var snap = transferCtx.Snapshot();
+                ResourceMetadata effectiveMeta = transferCtx.GetEffectiveMetadata(metadata);
+                Uri requestUrl = transferCtx.HasRefreshedUrl ? snap.Url : effectiveMeta.FinalUrl;
+
                 try
                 {
-                    client = WorkerHttpClientFactory.CreateClient(request);
+                    client = WorkerHttpClientFactory.CreateClient(
+                        request,
+                        requestUrl,
+                        snap.Credentials,
+                        useCredentialCache: snap.UseDigestHandshake);
+
                     var sendResult = await HttpRequestHelper.SendWithRedirectsAsync(
                         client,
-                        metadata.FinalUrl,
+                        requestUrl,
                         startOffset,
                         endOffset >= 0 ? endOffset : null,
-                        request.Headers,
+                        snap.Headers,
                         request.MaxRedirects,
-                        linkedCts.Token).ConfigureAwait(false);
+                        linkedCts.Token,
+                        credentials: snap.Credentials,
+                        preemptiveBasicAuth: !snap.UseDigestHandshake).ConfigureAwait(false);
 
                     response = sendResult.Response;
+                    Uri finalUri = sendResult.FinalUri;
 
                     if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
                     {
@@ -1169,7 +1285,35 @@ public sealed class DownloadEngine
                         continue;
                     }
 
-                    var headerValidation = ResponseValidator.ValidateSecondaryResponseHeaders(response, startOffset, metadata);
+                    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+                    {
+                        int statusCode = (int)response.StatusCode;
+                        var recovery = await transferCtx
+                            .TryRecoverAsync(response, snap.Generation, isSecondaryWorker: true, linkedCts.Token)
+                            .ConfigureAwait(false);
+                        DisposeProbeResources(ref stream, ref response, ref client, ref buffer);
+
+                        if (recovery.ShouldRetry)
+                        {
+                            attempt = Math.Max(0, attempt - 1);
+                            continue;
+                        }
+
+                        setFatalError(
+                            recovery.FatalErrorCode ?? DownloadErrorCodes.HttpError,
+                            recovery.FatalErrorMessage ?? $"Unexpected HTTP status {statusCode}.");
+                        coordinator.MarkFailed(slot);
+                        await linkedCts.CancelAsync().ConfigureAwait(false);
+                        return;
+                    }
+
+                    bool allowValidatorChange = transferCtx.AllowValidatorChange;
+                    effectiveMeta = transferCtx.GetEffectiveMetadata(metadata);
+                    var headerValidation = ResponseValidator.ValidateSecondaryResponseHeaders(
+                        response,
+                        startOffset,
+                        effectiveMeta,
+                        allowValidatorChange);
                     if (!headerValidation.IsValid)
                     {
                         DisposeProbeResources(ref stream, ref response, ref client, ref buffer);
@@ -1193,6 +1337,17 @@ public sealed class DownloadEngine
                         continue;
                     }
 
+                    if (allowValidatorChange)
+                    {
+                        effectiveMeta = effectiveMeta with
+                        {
+                            FinalUrl = finalUri,
+                            ETag = ResponseValidator.GetETag(response),
+                            LastModified = response.Content.Headers.LastModified
+                        };
+                        transferCtx.AdoptRefreshedMetadata(effectiveMeta);
+                    }
+
                     stream = await response.Content.ReadAsStreamAsync(linkedCts.Token).ConfigureAwait(false);
 
                     // Validate initial chunk of this secondary segment BEFORE writing to disk.
@@ -1207,9 +1362,9 @@ public sealed class DownloadEngine
                             reachedEof: false,
                             startOffset,
                             response.Content.Headers.ContentType?.MediaType,
-                            metadata,
-                            metadata.FinalUrl,
-                            metadata.TotalLength);
+                            effectiveMeta,
+                            effectiveMeta.FinalUrl,
+                            effectiveMeta.TotalLength);
 
                         if (!payloadValidation.IsValid)
                         {
@@ -1357,6 +1512,7 @@ public sealed class DownloadEngine
 
     private async Task RetrySingleStreamLoopAsync(
         DownloadRequest request,
+        ActiveTransferContext transferCtx,
         SafeFileHandle fileHandle,
         ResourceMetadata metadata,
         SegmentCoordinator coordinator,
@@ -1376,7 +1532,8 @@ public sealed class DownloadEngine
             TimeSpan backoff = adaptive.ReportTransientError(attempt);
             await Task.Delay(backoff, linkedCts.Token).ConfigureAwait(false);
 
-            var outcome = await ProbeForSlotAsync(request, 0, null, metadata, adaptive, setWarning, linkedCts.Token).ConfigureAwait(false);
+            var effectiveMeta = transferCtx.GetEffectiveMetadata(metadata);
+            var outcome = await ProbeForSlotAsync(request, transferCtx, 0, null, effectiveMeta, adaptive, setWarning, linkedCts.Token).ConfigureAwait(false);
             if (!outcome.Succeeded)
             {
                 setFatalError(outcome.ErrorCode ?? DownloadErrorCodes.HttpError, outcome.ErrorMessage ?? "Retry failed.");
@@ -1384,12 +1541,12 @@ public sealed class DownloadEngine
                 return;
             }
 
-            var slot = coordinator.InitializeUnknownLength(metadata.TotalLength, supportsRange: false);
-            RandomAccess.SetLength(fileHandle, 0);
+            var slot = coordinator.InitializeUnknownLength(effectiveMeta.TotalLength, supportsRange: false);
             bool completed = false;
             byte[]? chunk = outcome.InitialChunk;
             try
             {
+                RandomAccess.SetLength(fileHandle, 0);
                 using (outcome.Client)
                 using (outcome.Response)
                 using (outcome.Stream)
@@ -1411,8 +1568,27 @@ public sealed class DownloadEngine
                                 await StreamIntoSlotAsync(outcome.Stream!, fileHandle, slot, limiter, request.StallTimeout, linkedCts.Token).ConfigureAwait(false);
                 }
             }
-            catch (Exception ex) when (attempt < request.MaxRetriesPerSegment && !linkedCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
             {
+                return;
+            }
+            catch (Exception ex)
+            {
+                string classified = ClassifyExceptionErrorCode(ex);
+                if (classified is DownloadErrorCodes.DiskFull or DownloadErrorCodes.AccessDenied or DownloadErrorCodes.InvalidPath)
+                {
+                    setFatalError(classified, ex.Message);
+                    await linkedCts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                if (attempt >= request.MaxRetriesPerSegment || linkedCts.IsCancellationRequested)
+                {
+                    setFatalError(classified, $"Single-stream retry failed: {ex.Message}");
+                    await linkedCts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
                 setWarning($"Single-stream retry {attempt} failed: {ex.Message}");
             }
             finally
@@ -1618,6 +1794,245 @@ public sealed class DownloadEngine
         {
             // Never let checkpoint observer errors corrupt download execution.
         }
+    }
+
+    private sealed class ActiveTransferContext : IDisposable
+    {
+        private readonly DownloadRequest _request;
+        private readonly Lock _lock = new();
+        private readonly SemaphoreSlim _recoveryGate = new(1, 1);
+
+        private Uri _currentUrl;
+        private Dictionary<string, string>? _currentHeaders;
+        private NetworkCredential? _currentCredentials;
+        private bool _useDigestHandshake;
+        private bool _hasRefreshedUrl;
+        private bool _validatorsResetByRefresh;
+        private ResourceMetadata? _refreshedMetadata;
+        private int _generation;
+        private int _linkRefreshAttempts;
+        private int _authPromptAttempts;
+        private bool _linkRefreshDeclined;
+        private bool _authPromptDeclined;
+
+        public ActiveTransferContext(DownloadRequest request)
+        {
+            _request = request;
+            _currentUrl = request.Url;
+            _currentHeaders = request.Headers is not null
+                ? new Dictionary<string, string>(request.Headers, StringComparer.OrdinalIgnoreCase)
+                : null;
+            _currentCredentials = request.Credentials;
+        }
+
+        public bool AllowValidatorChange
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _validatorsResetByRefresh;
+                }
+            }
+        }
+
+        public bool HasRefreshedUrl
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _hasRefreshedUrl;
+                }
+            }
+        }
+
+        public TransferSnapshot Snapshot()
+        {
+            lock (_lock)
+            {
+                var headersCopy = _currentHeaders is not null
+                    ? new Dictionary<string, string>(_currentHeaders, StringComparer.OrdinalIgnoreCase)
+                    : null;
+                return new TransferSnapshot(_currentUrl, headersCopy, _currentCredentials, _useDigestHandshake, _generation);
+            }
+        }
+
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(fallback))]
+        public ResourceMetadata? GetEffectiveMetadata(ResourceMetadata? fallback)
+        {
+            lock (_lock)
+            {
+                return _refreshedMetadata ?? fallback;
+            }
+        }
+
+        public void AdoptRefreshedMetadata(ResourceMetadata metadata)
+        {
+            lock (_lock)
+            {
+                _refreshedMetadata = metadata;
+                _validatorsResetByRefresh = false;
+            }
+        }
+
+        public async Task<RecoveryOutcome> TryRecoverAsync(
+            HttpResponseMessage response,
+            int seenGeneration,
+            bool isSecondaryWorker,
+            CancellationToken cancellationToken)
+        {
+            bool isAuthChallenge = response.StatusCode == HttpStatusCode.Unauthorized ||
+                                   (response.StatusCode == HttpStatusCode.Forbidden && response.Headers.WwwAuthenticate.Count > 0);
+            int statusCode = (int)response.StatusCode;
+
+            await _recoveryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                Uri currentUrl;
+                NetworkCredential? currentCreds;
+                bool useDigest;
+                int currentGen;
+                bool declined;
+                int attempts;
+
+                lock (_lock)
+                {
+                    currentGen = _generation;
+                    if (currentGen != seenGeneration)
+                    {
+                        // Another worker already completed recovery while we waited.
+                        return RecoveryOutcome.Retry;
+                    }
+
+                    currentUrl = _currentUrl;
+                    currentCreds = _currentCredentials;
+                    useDigest = _useDigestHandshake;
+                    declined = isAuthChallenge ? _authPromptDeclined : _linkRefreshDeclined;
+                    attempts = isAuthChallenge ? _authPromptAttempts : _linkRefreshAttempts;
+                }
+
+                if (isAuthChallenge)
+                {
+                    var (scheme, realm) = ResponseValidator.ParseAuthChallenge(response);
+                    if (string.Equals(scheme, "Digest", StringComparison.OrdinalIgnoreCase) &&
+                        currentCreds is not null &&
+                        !useDigest)
+                    {
+                        lock (_lock)
+                        {
+                            _useDigestHandshake = true;
+                            _generation++;
+                        }
+
+                        return RecoveryOutcome.Retry;
+                    }
+
+                    if (declined || attempts >= 2 || _request.OnCredentialsRequestedAsync is null)
+                    {
+                        return RecoveryOutcome.Fatal(
+                            DownloadErrorCodes.AuthenticationRequired,
+                            $"HTTP {statusCode} authentication required.");
+                    }
+
+                    var credsResult = await _request
+                        .OnCredentialsRequestedAsync(
+                            new CredentialsRequestContext(_request.Id, currentUrl, statusCode, scheme, realm),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (credsResult is null)
+                    {
+                        lock (_lock)
+                        {
+                            _authPromptDeclined = true;
+                        }
+
+                        return RecoveryOutcome.Fatal(
+                            DownloadErrorCodes.AuthenticationRequired,
+                            $"HTTP {statusCode} authentication required.");
+                    }
+
+                    lock (_lock)
+                    {
+                        _currentCredentials = new NetworkCredential(credsResult.Username, credsResult.Password);
+                        _useDigestHandshake = string.Equals(scheme, "Digest", StringComparison.OrdinalIgnoreCase);
+                        _currentHeaders?.Remove("Authorization");
+                        _authPromptAttempts++;
+                        _generation++;
+                    }
+
+                    return RecoveryOutcome.Retry;
+                }
+
+                if (declined || attempts >= 2 || _request.OnLinkRefreshRequestedAsync is null)
+                {
+                    return RecoveryOutcome.Fatal(
+                        DownloadErrorCodes.LinkExpired,
+                        $"HTTP {statusCode} download link expired or access denied.");
+                }
+
+                var refreshed = await _request
+                    .OnLinkRefreshRequestedAsync(
+                        new LinkRefreshContext(_request.Id, currentUrl, statusCode, isSecondaryWorker),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (refreshed is null)
+                {
+                    lock (_lock)
+                    {
+                        _linkRefreshDeclined = true;
+                    }
+
+                    return RecoveryOutcome.Fatal(
+                        DownloadErrorCodes.LinkExpired,
+                        $"HTTP {statusCode} download link expired or access denied.");
+                }
+
+                lock (_lock)
+                {
+                    _currentUrl = refreshed.Url;
+                    _hasRefreshedUrl = true;
+                    if (refreshed.Headers is not null)
+                    {
+                        _currentHeaders ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var (k, v) in refreshed.Headers)
+                        {
+                            if (!string.IsNullOrWhiteSpace(k))
+                            {
+                                _currentHeaders[k] = v;
+                            }
+                        }
+                    }
+
+                    _validatorsResetByRefresh = true;
+                    _linkRefreshAttempts++;
+                    _generation++;
+                }
+
+                return RecoveryOutcome.Retry;
+            }
+            finally
+            {
+                _recoveryGate.Release();
+            }
+        }
+
+        public void Dispose() => _recoveryGate.Dispose();
+    }
+
+    private sealed record TransferSnapshot(
+        Uri Url,
+        IReadOnlyDictionary<string, string>? Headers,
+        NetworkCredential? Credentials,
+        bool UseDigestHandshake,
+        int Generation);
+
+    private readonly record struct RecoveryOutcome(bool ShouldRetry, string? FatalErrorCode, string? FatalErrorMessage)
+    {
+        public static RecoveryOutcome Retry { get; } = new(true, null, null);
+        public static RecoveryOutcome Fatal(string code, string message) => new(false, code, message);
     }
 
     private sealed record ProbeOutcome(

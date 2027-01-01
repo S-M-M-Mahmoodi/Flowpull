@@ -12,7 +12,7 @@ namespace Flowpull.Core.Persistence;
 /// </summary>
 public sealed class FlowpullDbStore : IAsyncDisposable
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -99,6 +99,16 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     created_utc TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS site_logins (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host_pattern TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    is_enabled INTEGER NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS downloads (
                     id TEXT PRIMARY KEY,
                     url TEXT NOT NULL,
@@ -131,7 +141,11 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     completed_utc TEXT NULL,
                     sort_order INTEGER NOT NULL,
                     pause_reason INTEGER NOT NULL DEFAULT 0,
-                    file_name_user_specified INTEGER NOT NULL DEFAULT 0
+                    file_name_user_specified INTEGER NOT NULL DEFAULT 0,
+                    expected_checksum TEXT NULL,
+                    computed_checksum TEXT NULL,
+                    checksum_status INTEGER NOT NULL DEFAULT 0,
+                    warning_message TEXT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_downloads_queue_status
@@ -199,14 +213,16 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     etag, last_modified, content_type, headers_json,
                     proxy_mode, proxy_host, proxy_port, proxy_username, proxy_password, is_proxy_overridden,
                     max_connections, rate_limit_bps, error_code, error_message,
-                    created_utc, updated_utc, completed_utc, sort_order, pause_reason, file_name_user_specified
+                    created_utc, updated_utc, completed_utc, sort_order, pause_reason, file_name_user_specified,
+                    expected_checksum, computed_checksum, checksum_status, warning_message
                 ) VALUES (
                     $id, $url, $final_url, $destination_path, $temp_file_path, $file_name,
                     $category_id, $queue_id, $status, $total_bytes, $downloaded_bytes, $supports_range,
                     $etag, $last_modified, $content_type, $headers_json,
                     $proxy_mode, $proxy_host, $proxy_port, $proxy_username, $proxy_password, $is_proxy_overridden,
                     $max_connections, $rate_limit_bps, $error_code, $error_message,
-                    $created_utc, $updated_utc, $completed_utc, $sort_order, $pause_reason, $file_name_user_specified
+                    $created_utc, $updated_utc, $completed_utc, $sort_order, $pause_reason, $file_name_user_specified,
+                    $expected_checksum, $computed_checksum, $checksum_status, $warning_message
                 );
                 """;
             BindDownloadParameters(cmd, job);
@@ -258,7 +274,11 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     completed_utc = $completed_utc,
                     sort_order = $sort_order,
                     pause_reason = $pause_reason,
-                    file_name_user_specified = $file_name_user_specified
+                    file_name_user_specified = $file_name_user_specified,
+                    expected_checksum = $expected_checksum,
+                    computed_checksum = $computed_checksum,
+                    checksum_status = $checksum_status,
+                    warning_message = $warning_message
                 WHERE id = $id;
                 """;
             BindDownloadParameters(cmd, job);
@@ -844,6 +864,85 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         }
     }
 
+    // ==================== Site Logins ====================
+
+    public async Task<IReadOnlyList<SiteLogin>> GetAllSiteLoginsAsync(CancellationToken cancellationToken = default)
+    {
+        var list = new List<SiteLogin>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM site_logins ORDER BY host_pattern ASC, created_utc ASC;";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            string? storedPass = GetNullableString(reader, "password");
+            string plainPass = string.IsNullOrEmpty(storedPass)
+                ? string.Empty
+                : (_secretProtector.Unprotect(storedPass) ?? string.Empty);
+
+            list.Add(new SiteLogin(
+                Guid.Parse(GetString(reader, "id")),
+                GetString(reader, "name"),
+                GetString(reader, "host_pattern"),
+                GetString(reader, "username"),
+                plainPass,
+                GetInt32(reader, "is_enabled") != 0,
+                DateTimeOffset.Parse(GetString(reader, "created_utc"))));
+        }
+
+        return list;
+    }
+
+    public async Task UpsertSiteLoginAsync(SiteLogin login, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(login);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO site_logins (id, name, host_pattern, username, password, is_enabled, created_utc)
+                VALUES ($id, $name, $host_pattern, $username, $password, $is_enabled, $created_utc)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    host_pattern = excluded.host_pattern,
+                    username = excluded.username,
+                    password = excluded.password,
+                    is_enabled = excluded.is_enabled;
+                """;
+            cmd.Parameters.AddWithValue("$id", login.Id.ToString("D"));
+            cmd.Parameters.AddWithValue("$name", login.Name);
+            cmd.Parameters.AddWithValue("$host_pattern", login.HostPattern);
+            cmd.Parameters.AddWithValue("$username", login.Username);
+            cmd.Parameters.AddWithValue("$password", _secretProtector.Protect(login.Password));
+            cmd.Parameters.AddWithValue("$is_enabled", login.IsEnabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("$created_utc", login.CreatedUtc.ToString("O"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task DeleteSiteLoginAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM site_logins WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     // ==================== Settings ====================
 
     public async Task<AppSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
@@ -939,6 +1038,48 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             if (!await ColumnExistsAsync(conn, tx, "downloads", "file_name_user_specified", cancellationToken).ConfigureAwait(false))
             {
                 await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN file_name_user_specified INTEGER NOT NULL DEFAULT 0;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await ExecuteNonQueryAsync(conn, tx, "PRAGMA user_version = 2;", cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (userVersion < 3)
+        {
+            await ExecuteNonQueryAsync(conn, tx, """
+                CREATE TABLE IF NOT EXISTS site_logins (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host_pattern TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    is_enabled INTEGER NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                """, cancellationToken).ConfigureAwait(false);
+
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "expected_checksum", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN expected_checksum TEXT NULL;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "computed_checksum", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN computed_checksum TEXT NULL;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "checksum_status", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN checksum_status INTEGER NOT NULL DEFAULT 0;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "warning_message", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN warning_message TEXT NULL;", cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -1240,6 +1381,10 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$sort_order", job.SortOrder);
         cmd.Parameters.AddWithValue("$pause_reason", (int)job.PauseReason);
         cmd.Parameters.AddWithValue("$file_name_user_specified", job.FileNameUserSpecified ? 1 : 0);
+        cmd.Parameters.AddWithValue("$expected_checksum", (object?)job.ExpectedChecksum ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$computed_checksum", (object?)job.ComputedChecksum ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$checksum_status", (int)job.ChecksumStatus);
+        cmd.Parameters.AddWithValue("$warning_message", (object?)job.WarningMessage ?? DBNull.Value);
     }
 
     private DownloadJob ReadDownloadJob(SqliteDataReader r)
@@ -1262,6 +1407,12 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             ? (PauseReason)r.GetInt32(prIdx)
             : PauseReason.None;
         bool fileNameUserSpecified = TryGetOrdinal(r, "file_name_user_specified", out int fnIdx) && !r.IsDBNull(fnIdx) && r.GetInt32(fnIdx) != 0;
+        string? expectedChecksum = TryGetOrdinal(r, "expected_checksum", out int ecIdx) && !r.IsDBNull(ecIdx) ? r.GetString(ecIdx) : null;
+        string? computedChecksum = TryGetOrdinal(r, "computed_checksum", out int ccIdx) && !r.IsDBNull(ccIdx) ? r.GetString(ccIdx) : null;
+        ChecksumStatus checksumStatus = TryGetOrdinal(r, "checksum_status", out int csIdx) && !r.IsDBNull(csIdx)
+            ? (ChecksumStatus)r.GetInt32(csIdx)
+            : ChecksumStatus.None;
+        string? warningMessage = TryGetOrdinal(r, "warning_message", out int wmIdx) && !r.IsDBNull(wmIdx) ? r.GetString(wmIdx) : null;
 
         return new DownloadJob(
             Id: Guid.Parse(GetString(r, "id")),
@@ -1291,7 +1442,11 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             CompletedUtc: completedStr is null ? null : DateTimeOffset.Parse(completedStr),
             SortOrder: GetInt32(r, "sort_order"),
             PauseReason: pauseReason,
-            FileNameUserSpecified: fileNameUserSpecified);
+            FileNameUserSpecified: fileNameUserSpecified,
+            ExpectedChecksum: expectedChecksum,
+            ComputedChecksum: computedChecksum,
+            ChecksumStatus: checksumStatus,
+            WarningMessage: warningMessage);
     }
 
     private static DownloadQueue ReadQueue(SqliteDataReader r)

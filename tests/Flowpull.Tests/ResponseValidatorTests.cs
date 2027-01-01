@@ -148,4 +148,49 @@ public sealed class ResponseValidatorTests
 
         Assert.True(result.IsValid);
     }
+
+    [Fact]
+    public void ValidateInitialPayloadBytes_WarnsOnShortExtensionlessPlainTextErrorPayload()
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("access denied: invalid token");
+        var result = ResponseValidator.ValidateInitialPayloadBytes(
+            payload,
+            reachedEof: true,
+            requestedStart: 0,
+            responseContentType: "text/plain; charset=utf-8",
+            baseline: null,
+            url: new Uri("http://example.com/download/42"),
+            expectedTotalLength: payload.Length);
+
+        Assert.True(result.IsValid);
+        Assert.False(string.IsNullOrWhiteSpace(result.Warning));
+    }
+
+    [Fact]
+    public void ValidateInitialPayloadBytes_DoesNotWarnOnCleanExtensionlessOrTxtFile()
+    {
+        byte[] cleanBody = Encoding.UTF8.GetBytes("Welcome to the documentation portal.");
+        var r1 = ResponseValidator.ValidateInitialPayloadBytes(
+            cleanBody,
+            reachedEof: true,
+            requestedStart: 0,
+            responseContentType: "text/plain",
+            baseline: null,
+            url: new Uri("http://example.com/docs/intro"),
+            expectedTotalLength: cleanBody.Length);
+        Assert.True(r1.IsValid);
+        Assert.Null(r1.Warning);
+
+        byte[] txtErrBody = Encoding.UTF8.GetBytes("access denied log line");
+        var r2 = ResponseValidator.ValidateInitialPayloadBytes(
+            txtErrBody,
+            reachedEof: true,
+            requestedStart: 0,
+            responseContentType: "text/plain",
+            baseline: null,
+            url: new Uri("http://example.com/report.txt"),
+            expectedTotalLength: txtErrBody.Length);
+        Assert.True(r2.IsValid);
+        Assert.Null(r2.Warning);
+    }
 }

@@ -12,12 +12,23 @@ public partial class BatchImportDialog : Window
     private readonly DownloadManager _manager;
     private IReadOnlyList<Uri> _previewUrls = [];
 
-    public BatchImportDialog(DownloadManager manager)
+    public BatchImportDialog(DownloadManager manager, IEnumerable<Uri>? prefillUrls = null)
     {
         InitializeComponent();
         _manager = manager;
         Icon = BrandIconGenerator.CreateWindowIcon();
         SourceInitialized += (_, _) => DarkTitleBarHelper.Apply(this);
+
+        if (prefillUrls is not null)
+        {
+            var list = prefillUrls.Select(u => u.AbsoluteUri).ToList();
+            if (list.Count > 0)
+            {
+                ImportTabs.SelectedIndex = 1;
+                UrlListTextBox.Text = string.Join(Environment.NewLine, list);
+            }
+        }
+
         Loaded += async (_, _) => await LoadAsync();
     }
 

@@ -7,7 +7,7 @@
     <Deterministic>true</Deterministic>
     <Authors>S.M.M.MAHMOODI</Authors>
     <Product>Flowpull</Product>
-    <Version>1.0.1</Version>
+    <Version>1.1.0</Version>
     <Description>Lightweight, local-first, zero-telemetry native Windows download manager and accelerator.</Description>
   </PropertyGroup>
 </Project>

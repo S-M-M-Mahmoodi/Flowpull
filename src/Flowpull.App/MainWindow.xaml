@@ -12,6 +12,10 @@
         Background="{DynamicResource WindowCanvasBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="{DynamicResource UiFontFamily}"
+        AllowDrop="True"
+        PreviewDragOver="Window_PreviewDragOver"
+        DragLeave="Window_DragLeave"
+        Drop="Window_Drop"
         PreviewKeyDown="Window_PreviewKeyDown">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis" />
@@ -73,9 +77,12 @@
                     <!-- Rail Footer: Tool Shortcuts + IPC Status -->
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
                         <Rectangle Height="1" Fill="{DynamicResource DividerBrush}" Margin="2,0,2,10" />
-                        <UniformGrid Columns="4" Margin="0,0,0,10">
+                        <UniformGrid Columns="5" Margin="0,0,0,10">
                             <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Proxy Rules" Click="ProxyRules_Click">
                                 <Path Data="{StaticResource IconShield}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Site Logins" Click="SiteLogins_Click">
+                                <Path Data="{StaticResource IconKey}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
                             </Button>
                             <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Queues &amp; Scheduler" Click="Queues_Click">
                                 <Path Data="{StaticResource IconClock}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
@@ -363,6 +370,7 @@
                           ItemsSource="{Binding DownloadsView}"
                           SelectedItem="{Binding SelectedDownload, Mode=TwoWay}"
                           RowHeight="{Binding RowHeight}"
+                          SelectionChanged="DownloadsGrid_SelectionChanged"
                           MouseDoubleClick="DownloadsGrid_MouseDoubleClick"
                           ContextMenuOpening="DownloadsContextMenu_Opening">
                     <DataGrid.ContextMenu>
@@ -370,8 +378,10 @@
                             <MenuItem Header="Open Floating Details" Click="CtxShowProgress_Click" />
                             <MenuItem Header="Resume" Click="ResumeSelected_Click" />
                             <MenuItem Header="Pause" Click="PauseSelected_Click" />
+                            <MenuItem Header="Refresh Download Link..." Click="CtxRefreshLink_Click" />
                             <MenuItem Header="Restart from Beginning" Click="CtxRestart_Click" />
                             <Separator />
+                            <MenuItem Header="Verify Checksum..." Click="CtxVerifyChecksum_Click" />
                             <MenuItem x:Name="MoveToQueueMenuItem" Header="Move to Queue" />
                             <MenuItem Header="Speed Limit">
                                 <MenuItem Header="Unlimited" Tag="0" Click="CtxSetSpeedLimit_Click" />
@@ -582,6 +592,20 @@
                 <!-- Scrollable Inspector Cards -->
                 <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                     <StackPanel>
+                        <!-- Non-blocking warning banner when server returned a suspicious short plain-text body -->
+                        <Border Visibility="{Binding HasWarning, Converter={StaticResource BoolToVis}}"
+                                Background="{DynamicResource WarningSoftBrush}"
+                                BorderBrush="{DynamicResource WarningBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="11,9"
+                                Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="RESPONSE WARNING" FontSize="9" FontWeight="SemiBold" Foreground="{DynamicResource WarningBrush}" Margin="0,0,0,3" />
+                                <TextBlock Text="{Binding WarningMessage}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
                         <!-- Hero Progress Card -->
                         <Border Style="{StaticResource CardStyle}" Padding="13" Margin="0,0,0,10">
                             <StackPanel>
@@ -607,6 +631,16 @@
                                     </Button>
                                     <Button Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Height="30" FontSize="12" Content="Show Folder" Click="RowOpenFolder_Click" />
                                 </Grid>
+                                <Button Visibility="{Binding CanRefreshLink, Converter={StaticResource BoolToVis}}"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="28"
+                                        Margin="0,8,0,0"
+                                        Click="InspectorRefreshLink_Click">
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                        <Path Data="{StaticResource IconRefresh}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="12" Height="12" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="Refresh Download Link" FontSize="11.5" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
                             </StackPanel>
                         </Border>
 
@@ -669,7 +703,7 @@
                         </Border>
 
                         <!-- Transfer Details Card -->
-                        <Border Style="{StaticResource CardStyle}" Padding="13,10">
+                        <Border Style="{StaticResource CardStyle}" Padding="13,10" Margin="0,0,0,10">
                             <StackPanel>
                                 <TextBlock Text="TRANSFER INFO" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
                                 <DockPanel Margin="0,0,0,5">
@@ -697,9 +731,64 @@
                                 </DockPanel>
                             </StackPanel>
                         </Border>
+
+                        <!-- Checksum Integrity Card -->
+                        <Border Style="{StaticResource CardStyle}" Padding="13,10">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Border x:Name="ChecksumBadgeBorder" DockPanel.Dock="Right" CornerRadius="5" Padding="6,1.5" Background="{DynamicResource CardElevatedBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1">
+                                        <TextBlock x:Name="ChecksumBadgeTextBlock" Text="{Binding ChecksumBadgeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                    </Border>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconShieldCheck}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="12" Height="12" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="INTEGRITY (SHA-256 / MD5)" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="6" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="InspectorChecksumBox" Grid.Column="0" Style="{StaticResource DarkTextBoxStyle}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" ToolTip="Expected SHA-256 or MD5 hash" />
+                                    <Button Grid.Column="2" Content="Verify" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="10,2" FontSize="11" Click="InspectorVerifyChecksum_Click" />
+                                </Grid>
+
+                                <DockPanel Visibility="{Binding HasComputedChecksum, Converter={StaticResource BoolToVis}}">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource RowButtonStyle}" Width="22" Height="22" ToolTip="Copy computed hash" Click="CopyComputedChecksum_Click">
+                                        <Path Data="{StaticResource IconCopy}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform" />
+                                    </Button>
+                                    <TextBlock Text="{Binding ComputedChecksum}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip="{Binding ComputedChecksum}" />
+                                </DockPanel>
+
+                                <TextBlock x:Name="InspectorChecksumStatusText" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
             </Grid>
         </Border>
+
+        <!-- Drag & Drop Overlay -->
+        <Grid x:Name="DropOverlay"
+              Grid.ColumnSpan="3"
+              Visibility="Collapsed"
+              IsHitTestVisible="False">
+            <Border Background="{DynamicResource AppBackgroundBrush}" Opacity="0.92" />
+            <Border Style="{StaticResource CardStyle}"
+                    BorderBrush="{DynamicResource AccentTextBrush}"
+                    BorderThickness="2"
+                    CornerRadius="12"
+                    Padding="28,22"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Path Data="{StaticResource IconDownloadCircle}" Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.8" Width="46" Height="46" Stretch="Uniform" HorizontalAlignment="Center" Margin="0,0,0,12" />
+                    <TextBlock Text="Drop link to download with Flowpull" FontFamily="{DynamicResource DisplayFontFamily}" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" HorizontalAlignment="Center" />
+                    <TextBlock Text="Drop one link to open Add Download, or multiple links for Batch Import." FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,5,0,0" />
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

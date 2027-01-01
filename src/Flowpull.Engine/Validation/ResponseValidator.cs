@@ -9,9 +9,10 @@ internal readonly record struct ParsedContentRange(long? Start, long? End, long?
     public bool HasRange => Start.HasValue && End.HasValue;
 }
 
-internal readonly record struct ValidationResult(bool IsValid, bool IsFatal, string? ErrorCode, string? Reason)
+internal readonly record struct ValidationResult(bool IsValid, bool IsFatal, string? ErrorCode, string? Reason, string? Warning = null)
 {
     public static ValidationResult Ok { get; } = new(true, false, null, null);
+    public static ValidationResult OkWithWarning(string warning) => new(true, false, null, null, warning);
     public static ValidationResult Recoverable(string errorCode, string reason) => new(false, false, errorCode, reason);
     public static ValidationResult Fatal(string errorCode, string reason) => new(false, true, errorCode, reason);
 }
@@ -137,30 +138,78 @@ internal static class ResponseValidator
             : null;
     }
 
+    public static (string? Scheme, string? Realm) ParseAuthChallenge(HttpResponseMessage response)
+    {
+        if (response.Headers.WwwAuthenticate.Count == 0)
+        {
+            return (null, null);
+        }
+
+        // Prefer Digest over Basic if both are offered; otherwise take the first scheme.
+        var challenges = response.Headers.WwwAuthenticate;
+        var chosen = challenges.FirstOrDefault(h => string.Equals(h.Scheme, "Digest", StringComparison.OrdinalIgnoreCase))
+            ?? challenges.FirstOrDefault(h => string.Equals(h.Scheme, "Basic", StringComparison.OrdinalIgnoreCase))
+            ?? challenges.FirstOrDefault();
+
+        if (chosen is null)
+        {
+            return (null, null);
+        }
+
+        string? realm = null;
+        if (!string.IsNullOrWhiteSpace(chosen.Parameter))
+        {
+            int idx = chosen.Parameter.IndexOf("realm=", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string after = chosen.Parameter[(idx + 6)..].TrimStart();
+                if (after.StartsWith('"'))
+                {
+                    int endQuote = after.IndexOf('"', 1);
+                    if (endQuote > 1)
+                    {
+                        realm = after[1..endQuote];
+                    }
+                }
+                else
+                {
+                    int comma = after.IndexOf(',');
+                    realm = (comma >= 0 ? after[..comma] : after).Trim();
+                }
+            }
+        }
+
+        return (chosen.Scheme, realm);
+    }
+
     public static ValidationResult ValidateResumeProbeHeaders(
         HttpResponseMessage response,
         long requestedStart,
-        ResourceMetadata baseline)
+        ResourceMetadata baseline,
+        bool allowValidatorChange = false)
     {
-        // Reject validator changes immediately (fatal) so we never mix bytes from different file versions.
-        string? etag = GetETag(response);
-        if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
-            !string.IsNullOrWhiteSpace(etag) &&
-            !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+        if (!allowValidatorChange)
         {
-            return ValidationResult.Fatal(
-                DownloadErrorCodes.ETagMismatch,
-                $"ETag changed from '{baseline.ETag}' to '{etag}'.");
-        }
+            // Reject validator changes immediately (fatal) so we never mix bytes from different file versions.
+            string? etag = GetETag(response);
+            if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
+                !string.IsNullOrWhiteSpace(etag) &&
+                !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+            {
+                return ValidationResult.Fatal(
+                    DownloadErrorCodes.ETagMismatch,
+                    $"ETag changed from '{baseline.ETag}' to '{etag}'.");
+            }
 
-        if (string.IsNullOrWhiteSpace(baseline.ETag) &&
-            baseline.LastModified.HasValue &&
-            response.Content.Headers.LastModified.HasValue &&
-            baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
-        {
-            return ValidationResult.Fatal(
-                DownloadErrorCodes.ResourceChanged,
-                $"Last-Modified changed from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+            if (string.IsNullOrWhiteSpace(baseline.ETag) &&
+                baseline.LastModified.HasValue &&
+                response.Content.Headers.LastModified.HasValue &&
+                baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
+            {
+                return ValidationResult.Fatal(
+                    DownloadErrorCodes.ResourceChanged,
+                    $"Last-Modified changed from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+            }
         }
 
         if (requestedStart > 0 && response.StatusCode != HttpStatusCode.PartialContent)
@@ -207,7 +256,8 @@ internal static class ResponseValidator
     public static ValidationResult ValidateSecondaryResponseHeaders(
         HttpResponseMessage response,
         long requestedStart,
-        ResourceMetadata baseline)
+        ResourceMetadata baseline,
+        bool allowValidatorChange = false)
     {
         if (response.StatusCode != HttpStatusCode.PartialContent)
         {
@@ -216,24 +266,27 @@ internal static class ResponseValidator
                 $"Expected 206 Partial Content for segment at {requestedStart}, got {(int)response.StatusCode}.");
         }
 
-        string? etag = GetETag(response);
-        if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
-            !string.IsNullOrWhiteSpace(etag) &&
-            !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+        if (!allowValidatorChange)
         {
-            return ValidationResult.Fatal(
-                DownloadErrorCodes.ETagMismatch,
-                $"ETag changed mid-download from '{baseline.ETag}' to '{etag}'.");
-        }
+            string? etag = GetETag(response);
+            if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
+                !string.IsNullOrWhiteSpace(etag) &&
+                !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+            {
+                return ValidationResult.Fatal(
+                    DownloadErrorCodes.ETagMismatch,
+                    $"ETag changed mid-download from '{baseline.ETag}' to '{etag}'.");
+            }
 
-        if (string.IsNullOrWhiteSpace(baseline.ETag) &&
-            baseline.LastModified.HasValue &&
-            response.Content.Headers.LastModified.HasValue &&
-            baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
-        {
-            return ValidationResult.Fatal(
-                DownloadErrorCodes.ResourceChanged,
-                $"Last-Modified changed mid-download from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+            if (string.IsNullOrWhiteSpace(baseline.ETag) &&
+                baseline.LastModified.HasValue &&
+                response.Content.Headers.LastModified.HasValue &&
+                baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
+            {
+                return ValidationResult.Fatal(
+                    DownloadErrorCodes.ResourceChanged,
+                    $"Last-Modified changed mid-download from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+            }
         }
 
         string? crHeader = response.Content.Headers.ContentRange?.ToString();
@@ -345,6 +398,22 @@ internal static class ResponseValidator
                     return ValidationResult.Recoverable(
                         DownloadErrorCodes.CorruptPayloadDetected,
                         $"Detected disguised server error payload containing '{sig}'.");
+                }
+            }
+        }
+        else if (requestedStart == 0 &&
+                 reachedEof &&
+                 buffer.Length > 0 &&
+                 buffer.Length < 4096 &&
+                 string.IsNullOrEmpty(urlExt) &&
+                 string.Equals(normalizedType, "text/plain", StringComparison.Ordinal))
+        {
+            foreach (string sig in ErrorTextSignatures)
+            {
+                if (lower.Contains(sig, StringComparison.Ordinal))
+                {
+                    return ValidationResult.OkWithWarning(
+                        $"Downloaded a short plain-text response containing '{sig}'. Verify the file is not a server error message.");
                 }
             }
         }

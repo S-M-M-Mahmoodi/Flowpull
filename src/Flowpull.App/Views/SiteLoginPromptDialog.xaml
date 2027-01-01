@@ -1,0 +1,43 @@
+<Window x:Class="Flowpull.App.Views.SiteLoginPromptDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Site Login Required"
+        Width="440"
+        Height="320"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{DynamicResource UiFontFamily}">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel>
+            <Border Style="{StaticResource CardStyle}" Padding="12" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock x:Name="HostText" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="ChallengeText" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="Username" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox x:Name="UsernameTextBox" Style="{StaticResource DarkTextBoxStyle}" Margin="0,0,0,10" />
+
+            <TextBlock Text="Password" Style="{StaticResource FieldLabelStyle}" />
+            <PasswordBox x:Name="PasswordBox" Style="{StaticResource DarkPasswordBoxStyle}" Margin="0,0,0,12" />
+
+            <CheckBox x:Name="SaveForSiteCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Save login for this site (encrypted with Windows DPAPI)" IsChecked="True" />
+        </StackPanel>
+
+        <DockPanel Grid.Row="1" Margin="0,12,0,0">
+            <TextBlock x:Name="ErrorText" DockPanel.Dock="Left" Foreground="{DynamicResource DangerBrush}" FontSize="11.5" VerticalAlignment="Center" />
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Sign In &amp; Resume" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" IsDefault="True" Click="SignIn_Click" />
+                <Button Content="Cancel" Style="{StaticResource SecondaryButtonStyle}" IsCancel="True" Click="Cancel_Click" />
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>

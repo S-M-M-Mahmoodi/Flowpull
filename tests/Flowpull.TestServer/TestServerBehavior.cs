@@ -19,6 +19,16 @@ public sealed class TestServerBehavior
 
     public IReadOnlyDictionary<string, string>? RequiredHeaders { get; init; }
 
+    public (string Username, string Password)? RequiredBasicCredentials { get; init; }
+    public (string Username, string Password)? RequiredDigestCredentials { get; init; }
+    public string AuthRealm { get; init; } = "FlowpullTest";
+
+    /// <summary>
+    /// Optional per-path override invoked with (path, 1-based requestIndex).
+    /// Returning a non-zero StatusCode sends that status immediately; returning 0 allows overriding ETag/Payload.
+    /// </summary>
+    public Func<string, int, (int StatusCode, string? ETag, byte[]? PayloadOverride)?>? PathResponseOverrides { get; init; }
+
     /// <summary>
     /// Given (1-based requestIndex, rangeStart), returns number of bytes after which to hard-drop the TCP socket,
     /// or null to send normally.

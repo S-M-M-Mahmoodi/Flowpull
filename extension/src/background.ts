@@ -1,3 +1,4 @@
+import { CONTEXT_MENU_ID, buildContextMenuNativeMessage, resolveContextMenuTargetUrl } from "./contextMenu.js";
 import { mergeCookieHeaders, selectCookiesForRequest } from "./cookies.js";
 import { shouldInterceptDownload } from "./filter.js";
 import { sendNativeMessage } from "./native.js";
@@ -188,6 +189,59 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   })();
 
   return true;
+});
+
+function registerContextMenus(): void {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_ID,
+      title: "Download with Flowpull",
+      contexts: ["link", "image", "video", "audio"],
+      targetUrlPatterns: ["http://*/*", "https://*/*"]
+    });
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  registerContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  registerContextMenus();
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== CONTEXT_MENU_ID) {
+    return;
+  }
+
+  void (async () => {
+    try {
+      const target = resolveContextMenuTargetUrl({
+        linkUrl: info.linkUrl,
+        srcUrl: info.srcUrl,
+        pageUrl: info.pageUrl || tab?.url,
+        frameUrl: info.frameUrl
+      });
+
+      if (!target) {
+        return;
+      }
+
+      const captured = requestCache.get(target.url);
+      const cookies = await getCookiesForUrl(target.url, Boolean(tab?.incognito));
+      const message = buildContextMenuNativeMessage(
+        target.url,
+        target.referrer,
+        cookies,
+        captured?.headers
+      );
+
+      await sendNativeMessage(message);
+    } catch {
+      // Ignore context-menu native host failures silently.
+    }
+  })();
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

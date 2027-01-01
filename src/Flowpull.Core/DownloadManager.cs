@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
+using System.Net;
 using Flowpull.Core.Models;
 using Flowpull.Core.Persistence;
 using Flowpull.Core.Proxy;
 using Flowpull.Core.Scheduling;
+using Flowpull.Core.Security;
+using Flowpull.Core.Verification;
 using Flowpull.Engine;
 using Flowpull.Engine.Models;
 using Flowpull.Engine.RateLimiting;
@@ -21,6 +24,17 @@ public sealed record DownloadEngineOptions
     public TimeSpan? MaxBackoff { get; init; }
     public int? MaxRetriesPerSegment { get; init; }
 }
+
+/// <summary>
+/// Context presented to the host UI when an active or resuming download needs a refreshed URL.
+/// </summary>
+public sealed record LinkRefreshRequest(
+    Guid DownloadId,
+    string FileName,
+    Uri CurrentUrl,
+    int HttpStatusCode,
+    long DownloadedBytes,
+    long? TotalBytes);
 
 /// <summary>
 /// High-level orchestrator tying together SQLite WAL persistence, queue concurrency,
@@ -63,6 +77,16 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
     public event EventHandler<Guid>? JobRemoved;
     public event EventHandler<DownloadProgressSnapshot>? ProgressUpdated;
     public event EventHandler<double>? AggregateSpeedUpdated;
+
+    /// <summary>
+    /// Optional interactive handler invoked when a signed/temporary link expires (403/410) during transfer.
+    /// </summary>
+    public Func<LinkRefreshRequest, CancellationToken, ValueTask<LinkRefreshResult?>>? LinkRefreshHandler { get; set; }
+
+    /// <summary>
+    /// Optional interactive handler invoked when a server responds with an HTTP authentication challenge (401).
+    /// </summary>
+    public Func<CredentialsRequestContext, CancellationToken, ValueTask<CredentialsPromptResult?>>? SiteCredentialsHandler { get; set; }
 
     public async Task InitializeAsync(
         bool? autoResumeInterrupted = null,
@@ -107,6 +131,19 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             ? options.DestinationDirectory
             : (!string.IsNullOrWhiteSpace(category.SaveDirectory) ? category.SaveDirectory! : settings.DefaultDownloadDirectory);
 
+        string? canonicalExpectedChecksum = null;
+        ChecksumStatus initialChecksumStatus = ChecksumStatus.None;
+        if (!string.IsNullOrWhiteSpace(options.ExpectedChecksum))
+        {
+            if (!ChecksumVerifier.TryParseExpectedChecksum(options.ExpectedChecksum, out _, out string canonical, out _, out string? checksumErr))
+            {
+                throw new ArgumentException(checksumErr ?? "Invalid expected checksum.", nameof(options));
+            }
+
+            canonicalExpectedChecksum = canonical;
+            initialChecksumStatus = ChecksumStatus.Pending;
+        }
+
         string destPath = EnsureUniqueDestinationPath(destDir, fileName, existingJobs.Select(j => j.DestinationPath));
         string uniqueFileName = Path.GetFileName(destPath);
         string tempPath = destPath + ".flowpart";
@@ -140,7 +177,11 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             CompletedUtc: null,
             SortOrder: Interlocked.Increment(ref _nextSortOrder),
             PauseReason: PauseReason.None,
-            FileNameUserSpecified: !string.IsNullOrWhiteSpace(options.FileName));
+            FileNameUserSpecified: !string.IsNullOrWhiteSpace(options.FileName),
+            ExpectedChecksum: canonicalExpectedChecksum,
+            ComputedChecksum: null,
+            ChecksumStatus: initialChecksumStatus,
+            WarningMessage: null);
 
         await _store.InsertDownloadAsync(job, cancellationToken).ConfigureAwait(false);
         JobAdded?.Invoke(this, job);
@@ -228,12 +269,192 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             ErrorCode = null,
             ErrorMessage = null,
             CompletedUtc = null,
-            UpdatedUtc = DateTimeOffset.UtcNow
+            UpdatedUtc = DateTimeOffset.UtcNow,
+            ComputedChecksum = null,
+            ChecksumStatus = string.IsNullOrWhiteSpace(job.ExpectedChecksum) ? ChecksumStatus.None : ChecksumStatus.Pending,
+            WarningMessage = null
         };
 
         await _store.UpdateDownloadAsync(reset, cancellationToken).ConfigureAwait(false);
         JobUpdated?.Invoke(this, reset);
         await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RefreshDownloadLinkAsync(
+        Guid downloadId,
+        Uri newUrl,
+        IReadOnlyDictionary<string, string>? updatedHeaders = null,
+        bool autoResume = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(newUrl);
+        if (newUrl.Scheme is not ("http" or "https"))
+        {
+            throw new ArgumentException("Refreshed URL must use http:// or https://.", nameof(newUrl));
+        }
+
+        if (_activeExecutions.TryGetValue(downloadId, out var active))
+        {
+            active.UserPaused = true;
+            active.PauseReason = PauseReason.User;
+            await active.Cts.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await active.Task.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
+        if (job is null)
+        {
+            return;
+        }
+
+        var mergedHeaders = new Dictionary<string, string>(job.Headers, StringComparer.OrdinalIgnoreCase);
+        if (updatedHeaders is not null)
+        {
+            foreach (var (k, v) in updatedHeaders)
+            {
+                if (string.IsNullOrWhiteSpace(k))
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(v))
+                {
+                    mergedHeaders.Remove(k);
+                }
+                else
+                {
+                    mergedHeaders[k] = v;
+                }
+            }
+        }
+
+        var refreshed = job with
+        {
+            Url = newUrl,
+            FinalUrl = null,
+            ETag = null,
+            LastModified = null,
+            Headers = mergedHeaders,
+            ErrorCode = null,
+            ErrorMessage = null,
+            WarningMessage = null,
+            Status = autoResume ? DownloadStatus.Queued : DownloadStatus.Paused,
+            PauseReason = autoResume ? PauseReason.None : PauseReason.User,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+
+        await _store.UpdateDownloadAsync(refreshed, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, refreshed);
+
+        if (autoResume)
+        {
+            var queue = await _store.GetQueueAsync(job.QueueId, cancellationToken).ConfigureAwait(false);
+            if (queue is not null && queue.IsManuallyStopped)
+            {
+                await _store.UpsertQueueAsync(queue with { IsManuallyStopped = false }, cancellationToken).ConfigureAwait(false);
+            }
+
+            await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<SiteLogin?> FindMatchingSiteLoginAsync(Uri url, CancellationToken cancellationToken = default)
+    {
+        var logins = await _store.GetAllSiteLoginsAsync(cancellationToken).ConfigureAwait(false);
+        return SiteLoginMatcher.FindBestMatch(url, logins);
+    }
+
+    public async Task UpdateExpectedChecksumAsync(
+        Guid downloadId,
+        string? expectedChecksum,
+        CancellationToken cancellationToken = default)
+    {
+        var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
+        if (job is null)
+        {
+            return;
+        }
+
+        string? canonical = null;
+        ChecksumStatus status = ChecksumStatus.None;
+        if (!string.IsNullOrWhiteSpace(expectedChecksum))
+        {
+            if (!ChecksumVerifier.TryParseExpectedChecksum(expectedChecksum, out _, out string parsedCanonical, out _, out string? error))
+            {
+                throw new ArgumentException(error ?? "Invalid checksum format.", nameof(expectedChecksum));
+            }
+
+            canonical = parsedCanonical;
+            status = ChecksumStatus.Pending;
+        }
+
+        var updated = job with
+        {
+            ExpectedChecksum = canonical,
+            ComputedChecksum = canonical is null ? null : job.ComputedChecksum,
+            ChecksumStatus = status,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+
+        await _store.UpdateDownloadAsync(updated, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, updated);
+    }
+
+    public async Task<ChecksumVerificationResult> VerifyDownloadChecksumAsync(
+        Guid downloadId,
+        string? expectedChecksumOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
+        if (job is null)
+        {
+            return new ChecksumVerificationResult(ChecksumStatus.Error, ChecksumAlgorithm.None, expectedChecksumOverride, null, "Download job not found.");
+        }
+
+        string? rawExpected = !string.IsNullOrWhiteSpace(expectedChecksumOverride)
+            ? expectedChecksumOverride
+            : job.ExpectedChecksum;
+
+        if (string.IsNullOrWhiteSpace(rawExpected))
+        {
+            return new ChecksumVerificationResult(ChecksumStatus.Error, ChecksumAlgorithm.None, null, null, "No expected checksum provided.");
+        }
+
+        if (!ChecksumVerifier.TryParseExpectedChecksum(rawExpected, out _, out string canonicalExpected, out _, out string? parseError))
+        {
+            return new ChecksumVerificationResult(ChecksumStatus.Error, ChecksumAlgorithm.None, rawExpected, null, parseError);
+        }
+
+        var verifyingJob = job with
+        {
+            ExpectedChecksum = canonicalExpected,
+            ChecksumStatus = ChecksumStatus.Verifying,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+        await _store.UpdateDownloadAsync(verifyingJob, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, verifyingJob);
+
+        var verification = await ChecksumVerifier.VerifyFileAsync(job.DestinationPath, canonicalExpected, cancellationToken)
+            .ConfigureAwait(false);
+
+        var latest = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false) ?? verifyingJob;
+        var completedJob = latest with
+        {
+            ExpectedChecksum = canonicalExpected,
+            ComputedChecksum = verification.ComputedChecksum ?? latest.ComputedChecksum,
+            ChecksumStatus = verification.Status,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+        await _store.UpdateDownloadAsync(completedJob, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, completedJob);
+
+        return verification;
     }
 
     public async Task MoveDownloadToQueueAsync(Guid downloadId, Guid targetQueueId, CancellationToken cancellationToken = default)
@@ -583,6 +804,16 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             var existingSegments = await _store.GetSegmentsAsync(job.Id, CancellationToken.None).ConfigureAwait(false);
             bool canResume = existingSegments.Count > 0 && File.Exists(job.TempFilePath) && job.ToKnownMetadata() is not null;
 
+            NetworkCredential? initialCredentials = null;
+            if (!job.Headers.ContainsKey("Authorization"))
+            {
+                var matchingLogin = await FindMatchingSiteLoginAsync(job.Url, CancellationToken.None).ConfigureAwait(false);
+                if (matchingLogin is not null)
+                {
+                    initialCredentials = new NetworkCredential(matchingLogin.Username, matchingLogin.Password);
+                }
+            }
+
             var request = new DownloadRequest
             {
                 Id = job.Id,
@@ -590,6 +821,7 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 DestinationPath = job.DestinationPath,
                 TempFilePath = job.TempFilePath,
                 Headers = job.Headers.Count > 0 ? job.Headers : null,
+                Credentials = initialCredentials,
                 Proxy = job.Proxy,
                 MaxConnections = job.MaxConnections,
                 InitialConnections = Math.Min(settings.DefaultInitialConnections, job.MaxConnections),
@@ -603,6 +835,99 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 MaxRetriesPerSegment = _engineOverrides?.MaxRetriesPerSegment ?? 8,
                 ResumeSegments = canResume ? existingSegments : null,
                 KnownMetadata = canResume ? job.ToKnownMetadata() : null,
+                OnLinkRefreshRequestedAsync = LinkRefreshHandler is null
+                    ? null
+                    : async (ctx, ct) =>
+                    {
+                        DownloadJob snap;
+                        lock (stateGate)
+                        {
+                            snap = current;
+                        }
+
+                        var req = new LinkRefreshRequest(
+                            ctx.DownloadId,
+                            snap.FileName,
+                            ctx.CurrentUrl,
+                            ctx.HttpStatusCode,
+                            snap.DownloadedBytes,
+                            snap.TotalBytes);
+
+                        var refreshed = await LinkRefreshHandler(req, ct).ConfigureAwait(false);
+                        if (refreshed is not null)
+                        {
+                            var updated = UpdateCurrent(c =>
+                            {
+                                var merged = new Dictionary<string, string>(c.Headers, StringComparer.OrdinalIgnoreCase);
+                                if (refreshed.Headers is not null)
+                                {
+                                    foreach (var (k, v) in refreshed.Headers)
+                                    {
+                                        if (!string.IsNullOrWhiteSpace(k))
+                                        {
+                                            merged[k] = v;
+                                        }
+                                    }
+                                }
+
+                                return c with
+                                {
+                                    Url = refreshed.Url,
+                                    FinalUrl = null,
+                                    ETag = null,
+                                    LastModified = null,
+                                    Headers = merged,
+                                    WarningMessage = null,
+                                    UpdatedUtc = DateTimeOffset.UtcNow
+                                };
+                            });
+
+                            await _store.UpdateDownloadAsync(updated, CancellationToken.None).ConfigureAwait(false);
+                            JobUpdated?.Invoke(this, updated);
+                        }
+
+                        return refreshed;
+                    },
+                OnCredentialsRequestedAsync = SiteCredentialsHandler is null
+                    ? null
+                    : async (ctx, ct) =>
+                    {
+                        var creds = await SiteCredentialsHandler(ctx, ct).ConfigureAwait(false);
+                        if (creds is not null)
+                        {
+                            if (creds.SaveForSite)
+                            {
+                                string hostPattern = ctx.Url.Host;
+                                var existingLogins = await _store.GetAllSiteLoginsAsync(CancellationToken.None).ConfigureAwait(false);
+                                var match = existingLogins.FirstOrDefault(l =>
+                                    string.Equals(l.HostPattern, hostPattern, StringComparison.OrdinalIgnoreCase));
+                                var loginToSave = new SiteLogin(
+                                    match?.Id ?? Guid.NewGuid(),
+                                    match?.Name ?? hostPattern,
+                                    hostPattern,
+                                    creds.Username,
+                                    creds.Password,
+                                    IsEnabled: true,
+                                    match?.CreatedUtc ?? DateTimeOffset.UtcNow);
+                                await _store.UpsertSiteLoginAsync(loginToSave, CancellationToken.None).ConfigureAwait(false);
+                            }
+                            else if (!string.Equals(ctx.AuthScheme, "Digest", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var updated = UpdateCurrent(c =>
+                                {
+                                    var merged = new Dictionary<string, string>(c.Headers, StringComparer.OrdinalIgnoreCase)
+                                    {
+                                        ["Authorization"] = SiteLoginMatcher.CreateBasicAuthorizationHeader(creds.Username, creds.Password)
+                                    };
+                                    return c with { Headers = merged, UpdatedUtc = DateTimeOffset.UtcNow };
+                                });
+                                await _store.UpdateDownloadAsync(updated, CancellationToken.None).ConfigureAwait(false);
+                                JobUpdated?.Invoke(this, updated);
+                            }
+                        }
+
+                        return creds;
+                    },
                 OnCheckpointAsync = async (segments, metadata, ct) =>
                 {
                     await _store.SaveSegmentsAsync(job.Id, segments, CancellationToken.None).ConfigureAwait(false);
@@ -712,6 +1037,7 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                     PauseReason = PauseReason.None,
                     ErrorCode = null,
                     ErrorMessage = null,
+                    WarningMessage = result.Warning,
                     UpdatedUtc = DateTimeOffset.UtcNow,
                     CompletedUtc = DateTimeOffset.UtcNow
                 });
@@ -764,6 +1090,30 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
 
                 await _store.UpdateDownloadAsync(finalSnapshot, CancellationToken.None).ConfigureAwait(false);
                 JobUpdated?.Invoke(this, finalSnapshot);
+
+                if (result.Succeeded && !string.IsNullOrWhiteSpace(finalSnapshot.ExpectedChecksum))
+                {
+                    var verifying = UpdateCurrent(c => c with
+                    {
+                        ChecksumStatus = ChecksumStatus.Verifying,
+                        UpdatedUtc = DateTimeOffset.UtcNow
+                    });
+                    await _store.UpdateDownloadAsync(verifying, CancellationToken.None).ConfigureAwait(false);
+                    JobUpdated?.Invoke(this, verifying);
+
+                    var verification = await ChecksumVerifier
+                        .VerifyFileAsync(verifying.DestinationPath, verifying.ExpectedChecksum!, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    var verifiedSnapshot = UpdateCurrent(c => c with
+                    {
+                        ComputedChecksum = verification.ComputedChecksum ?? c.ComputedChecksum,
+                        ChecksumStatus = verification.Status,
+                        UpdatedUtc = DateTimeOffset.UtcNow
+                    });
+                    await _store.UpdateDownloadAsync(verifiedSnapshot, CancellationToken.None).ConfigureAwait(false);
+                    JobUpdated?.Invoke(this, verifiedSnapshot);
+                }
             }
         }
         catch (Exception ex)

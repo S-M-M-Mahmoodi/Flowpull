@@ -10,4 +10,5 @@ public sealed record DownloadResult(
     ResourceMetadata? Metadata,
     string? ErrorCode,
     string? ErrorMessage,
-    IReadOnlyList<SegmentCheckpoint> FinalSegments);
+    IReadOnlyList<SegmentCheckpoint> FinalSegments,
+    string? Warning = null);

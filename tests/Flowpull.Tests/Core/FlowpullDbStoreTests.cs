@@ -378,6 +378,87 @@ public sealed class FlowpullDbStoreTests : IDisposable
         Assert.Equal(defaultCategory.Id, reloaded.CategoryId);
     }
 
+    [Fact]
+    public async Task SiteLogins_ProtectsPasswordsAndPersistsChecksumAndWarningColumns()
+    {
+        var protector = new FakePrefixSecretProtector();
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir, protector);
+        await store.InitializeAsync();
+        Assert.Equal(FlowpullDbStore.CurrentSchemaVersion, await store.GetSchemaVersionAsync());
+
+        var login = new SiteLogin(Guid.NewGuid(), "Docs", "docs.example.com", "alice", "super-secret", true, DateTimeOffset.UtcNow);
+        await store.UpsertSiteLoginAsync(login);
+
+        var loaded = (await store.GetAllSiteLoginsAsync()).Single();
+        Assert.Equal("alice", loaded.Username);
+        Assert.Equal("super-secret", loaded.Password);
+
+        // Verify password is encrypted at rest in SQLite.
+        await using (var rawConn = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await rawConn.OpenAsync();
+            await using var cmd = rawConn.CreateCommand();
+            cmd.CommandText = $"SELECT password FROM site_logins WHERE id = '{login.Id:D}';";
+            string rawPass = (string)(await cmd.ExecuteScalarAsync())!;
+            Assert.StartsWith("mock:v1:", rawPass);
+            Assert.DoesNotContain("super-secret", rawPass);
+
+            // Corrupt cipher must never crash reads.
+            cmd.CommandText = $"UPDATE site_logins SET password = 'dpapi:v1:!!!corrupt!!!' WHERE id = '{login.Id:D}';";
+            await cmd.ExecuteNonQueryAsync();
+        }
+        SqliteConnection.ClearAllPools();
+
+        var corruptLoaded = (await store.GetAllSiteLoginsAsync()).Single();
+        Assert.Equal(string.Empty, corruptLoaded.Password);
+
+        // Verify checksum & warning columns round-trip.
+        var queue = (await store.GetAllQueuesAsync()).First();
+        var cat = (await store.GetAllCategoriesAsync()).First();
+        string expected = "sha256:" + new string('a', 64);
+        var job = new DownloadJob(
+            Guid.NewGuid(),
+            new Uri("https://example.com/file.bin"),
+            null,
+            Path.Combine(_tempDir, "file.bin"),
+            Path.Combine(_tempDir, "file.bin.flowpart"),
+            "file.bin",
+            cat.Id,
+            queue.Id,
+            DownloadStatus.Completed,
+            100,
+            100,
+            true,
+            null,
+            null,
+            "text/plain",
+            new Dictionary<string, string>(),
+            ProxyConfig.Direct,
+            false,
+            4,
+            0,
+            null,
+            null,
+            DateTimeOffset.UtcNow,
+            DateTimeOffset.UtcNow,
+            DateTimeOffset.UtcNow,
+            1,
+            PauseReason.None,
+            false,
+            expected,
+            expected,
+            ChecksumStatus.Verified,
+            "Short plain-text warning");
+
+        await store.InsertDownloadAsync(job);
+        var loadedJob = await store.GetDownloadAsync(job.Id);
+        Assert.NotNull(loadedJob);
+        Assert.Equal(expected, loadedJob!.ExpectedChecksum);
+        Assert.Equal(expected, loadedJob.ComputedChecksum);
+        Assert.Equal(ChecksumStatus.Verified, loadedJob.ChecksumStatus);
+        Assert.Equal("Short plain-text warning", loadedJob.WarningMessage);
+    }
+
     private sealed class FakePrefixSecretProtector : ISecretProtector
     {
         private const string Prefix = "mock:v1:";

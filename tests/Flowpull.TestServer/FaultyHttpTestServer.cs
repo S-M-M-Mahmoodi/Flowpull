@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Flowpull.TestServer;
@@ -105,6 +106,66 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                         return;
                     }
 
+                    // Validate Basic authentication if required.
+                    if (_behavior.RequiredBasicCredentials is { } basicCreds)
+                    {
+                        string expectedBasic = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{basicCreds.Username}:{basicCreds.Password}"));
+                        if (!headers.TryGetValue("Authorization", out string? authVal) ||
+                            !string.Equals(authVal.Trim(), expectedBasic, StringComparison.Ordinal))
+                        {
+                            await SendSimpleResponseAsync(
+                                stream,
+                                401,
+                                "Unauthorized",
+                                [("WWW-Authenticate", $"Basic realm=\"{_behavior.AuthRealm}\""), ("Content-Type", "text/plain")],
+                                Encoding.UTF8.GetBytes("Authentication required"),
+                                _cts.Token).ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
+                    // Validate Digest (MD5, qop="auth") authentication if required.
+                    if (_behavior.RequiredDigestCredentials is { } digestCreds)
+                    {
+                        const string nonce = "flowpull-nonce-1";
+                        if (!ValidateDigestAuthorization(headers, method, path, digestCreds.Username, digestCreds.Password, _behavior.AuthRealm, nonce))
+                        {
+                            await SendSimpleResponseAsync(
+                                stream,
+                                401,
+                                "Unauthorized",
+                                [("WWW-Authenticate", $"Digest realm=\"{_behavior.AuthRealm}\", nonce=\"{nonce}\", qop=\"auth\", algorithm=MD5"), ("Content-Type", "text/plain")],
+                                Encoding.UTF8.GetBytes("Digest authentication required"),
+                                _cts.Token).ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
+                    // Optional per-path response override (for simulating expired/refreshed signed URLs).
+                    byte[] effectivePayload = _behavior.Payload;
+                    string? overrideETag = null;
+                    if (_behavior.PathResponseOverrides?.Invoke(path, reqIndex) is { } pathOverride)
+                    {
+                        if (pathOverride.StatusCode != 0 && pathOverride.StatusCode != 200 && pathOverride.StatusCode != 206)
+                        {
+                            await SendSimpleResponseAsync(
+                                stream,
+                                pathOverride.StatusCode,
+                                pathOverride.StatusCode == 410 ? "Gone" : "Forbidden",
+                                [("Content-Type", "text/plain")],
+                                Encoding.UTF8.GetBytes($"Path returned HTTP {pathOverride.StatusCode}"),
+                                _cts.Token).ConfigureAwait(false);
+                            return;
+                        }
+
+                        if (pathOverride.PayloadOverride is not null)
+                        {
+                            effectivePayload = pathOverride.PayloadOverride;
+                        }
+
+                        overrideETag = pathOverride.ETag;
+                    }
+
                     // Validate required headers (e.g. Cookie, Referer, User-Agent).
                     if (_behavior.RequiredHeaders is not null)
                     {
@@ -147,14 +208,14 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                     }
 
                     // Parse Range header.
-                    bool hasRange = TryParseRangeHeader(headers, _behavior.Payload.Length, out long rangeStart, out long rangeEnd, out bool validRange);
+                    bool hasRange = TryParseRangeHeader(headers, effectivePayload.Length, out long rangeStart, out long rangeEnd, out bool validRange);
                     if (hasRange && !validRange && _behavior.SupportsRange)
                     {
                         await SendSimpleResponseAsync(
                             stream,
                             416,
                             "Range Not Satisfiable",
-                            [("Content-Range", $"bytes */{_behavior.Payload.Length}")],
+                            [("Content-Range", $"bytes */{effectivePayload.Length}")],
                             [],
                             _cts.Token).ConfigureAwait(false);
                         return;
@@ -179,7 +240,7 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                         };
                         if (_behavior.BogusStatusCode == 206 && _behavior.IncludeBogusContentRange)
                         {
-                            bogusHeaders.Add(("Content-Range", $"bytes 0-{Math.Max(0, bogusBytes.Length - 1)}/{_behavior.Payload.Length}"));
+                            bogusHeaders.Add(("Content-Range", $"bytes 0-{Math.Max(0, bogusBytes.Length - 1)}/{effectivePayload.Length}"));
                         }
 
                         string reason = _behavior.BogusStatusCode == 206 ? "Partial Content" : "OK";
@@ -189,8 +250,8 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                     }
 
                     // Determine ETag and Content-Type for this request.
-                    string? etag = _behavior.ETag;
-                    if (_behavior.SwitchETagAfterRequestCount.HasValue && reqIndex > _behavior.SwitchETagAfterRequestCount.Value)
+                    string? etag = overrideETag ?? _behavior.ETag;
+                    if (overrideETag is null && _behavior.SwitchETagAfterRequestCount.HasValue && reqIndex > _behavior.SwitchETagAfterRequestCount.Value)
                     {
                         etag = _behavior.SwitchedETag;
                     }
@@ -204,8 +265,8 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
 
                     bool isPartial = _behavior.SupportsRange && hasRange && validRange;
                     long start = isPartial ? rangeStart : 0;
-                    long end = isPartial ? rangeEnd : _behavior.Payload.Length - 1;
-                    long contentLength = _behavior.Payload.Length == 0 ? 0 : (end - start + 1);
+                    long end = isPartial ? rangeEnd : effectivePayload.Length - 1;
+                    long contentLength = effectivePayload.Length == 0 ? 0 : (end - start + 1);
 
                     var sb = new StringBuilder();
                     sb.Append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
@@ -213,7 +274,7 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                     if (isPartial)
                     {
                         sb.Append($"Accept-Ranges: bytes\r\n");
-                        sb.Append($"Content-Range: bytes {start}-{end}/{_behavior.Payload.Length}\r\n");
+                        sb.Append($"Content-Range: bytes {start}-{end}/{effectivePayload.Length}\r\n");
                         sb.Append($"Content-Length: {contentLength}\r\n");
                     }
                     else if (_behavior.SendContentLengthOn200)
@@ -283,7 +344,7 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                             toSend = Math.Max(0, dropAfterBytes.Value - (int)bytesSent);
                             if (toSend > 0)
                             {
-                                await stream.WriteAsync(_behavior.Payload.AsMemory(offset, toSend), _cts.Token).ConfigureAwait(false);
+                                await stream.WriteAsync(effectivePayload.AsMemory(offset, toSend), _cts.Token).ConfigureAwait(false);
                                 await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
                             }
 
@@ -292,7 +353,7 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
                             return;
                         }
 
-                        await stream.WriteAsync(_behavior.Payload.AsMemory(offset, toSend), _cts.Token).ConfigureAwait(false);
+                        await stream.WriteAsync(effectivePayload.AsMemory(offset, toSend), _cts.Token).ConfigureAwait(false);
                         bytesSent += toSend;
                         offset += toSend;
                         remaining -= toSend;
@@ -451,6 +512,61 @@ public sealed class FaultyHttpTestServer : IAsyncDisposable
         end = Math.Min(end, payloadLength - 1);
         valid = true;
         return true;
+    }
+
+    private static bool ValidateDigestAuthorization(
+        Dictionary<string, string> headers,
+        string method,
+        string path,
+        string expectedUser,
+        string expectedPass,
+        string realm,
+        string nonce)
+    {
+        if (!headers.TryGetValue("Authorization", out string? auth) ||
+            !auth.StartsWith("Digest ", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var parts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string token in auth[7..].Split(',', StringSplitOptions.TrimEntries))
+        {
+            int eq = token.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            string key = token[..eq].Trim();
+            string val = token[(eq + 1)..].Trim().Trim('"');
+            parts[key] = val;
+        }
+
+        if (!parts.TryGetValue("username", out string? user) ||
+            !string.Equals(user, expectedUser, StringComparison.Ordinal) ||
+            !parts.TryGetValue("response", out string? clientResponse) ||
+            !parts.TryGetValue("uri", out string? uri))
+        {
+            return false;
+        }
+
+        static string Md5Hex(string s) => Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(s)));
+        string ha1 = Md5Hex($"{expectedUser}:{realm}:{expectedPass}");
+        string ha2 = Md5Hex($"{method}:{uri}");
+        string expectedResponse;
+        if (parts.TryGetValue("qop", out string? qop) &&
+            parts.TryGetValue("nc", out string? nc) &&
+            parts.TryGetValue("cnonce", out string? cnonce))
+        {
+            expectedResponse = Md5Hex($"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}");
+        }
+        else
+        {
+            expectedResponse = Md5Hex($"{ha1}:{nonce}:{ha2}");
+        }
+
+        return string.Equals(clientResponse, expectedResponse, StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task SendSimpleResponseAsync(

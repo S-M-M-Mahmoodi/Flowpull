@@ -1,11 +1,16 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using Flowpull.App.Services;
 using Flowpull.App.ViewModels;
 using Flowpull.App.Views;
+using Flowpull.Core;
 using Flowpull.Core.Models;
+using Flowpull.Core.Parsing;
+using Flowpull.Core.Verification;
+using Flowpull.Engine.Models;
 
 namespace Flowpull.App;
 
@@ -14,6 +19,7 @@ public partial class MainWindow : Window
     private readonly MainViewModel _vm;
     private readonly ClipboardMonitorService _clipboardMonitor = new();
     private readonly Dictionary<Guid, DownloadProgressWindow> _progressWindows = [];
+    private DownloadItemViewModel? _observedSelectedItem;
     private bool _allowRealClose;
     private bool _deferredCloseRequested;
 
@@ -138,6 +144,86 @@ public partial class MainWindow : Window
         win.Show();
     }
 
+    public async ValueTask<LinkRefreshResult?> PromptLinkRefreshAsync(LinkRefreshRequest request, CancellationToken cancellationToken)
+    {
+        var tcs = new TaskCompletionSource<LinkRefreshResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetResult(null);
+                return;
+            }
+
+            var dlg = new RefreshLinkDialog(request);
+            AttachOwnerSafely(dlg);
+
+            using var reg = cancellationToken.Register(() =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    try
+                    {
+                        if (dlg.IsLoaded)
+                        {
+                            dlg.Close();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+            });
+
+            dlg.Topmost = true;
+            bool? ok = dlg.ShowDialog();
+            tcs.TrySetResult(ok == true ? dlg.Result : null);
+        });
+
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    public async ValueTask<CredentialsPromptResult?> PromptSiteCredentialsAsync(CredentialsRequestContext context, CancellationToken cancellationToken)
+    {
+        var tcs = new TaskCompletionSource<CredentialsPromptResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetResult(null);
+                return;
+            }
+
+            var dlg = new SiteLoginPromptDialog(context);
+            AttachOwnerSafely(dlg);
+
+            using var reg = cancellationToken.Register(() =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    try
+                    {
+                        if (dlg.IsLoaded)
+                        {
+                            dlg.Close();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+            });
+
+            dlg.Topmost = true;
+            bool? ok = dlg.ShowDialog();
+            tcs.TrySetResult(ok == true ? dlg.Result : null);
+        });
+
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
         if (!_allowRealClose && _vm.Settings.CloseToTray)
@@ -153,6 +239,12 @@ public partial class MainWindow : Window
             e.Cancel = true;
             RequestCleanExitCallback.Invoke();
             return;
+        }
+
+        if (_observedSelectedItem is not null)
+        {
+            _observedSelectedItem.PropertyChanged -= OnSelectedDownloadPropertyChanged;
+            _observedSelectedItem = null;
         }
 
         _clipboardMonitor.Dispose();
@@ -353,6 +445,347 @@ public partial class MainWindow : Window
     {
         var dlg = new ProxyRulesDialog(_vm.Manager.Store) { Owner = this };
         dlg.ShowDialog();
+    }
+
+    private void SiteLogins_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SiteLoginsDialog(_vm.Manager.Store) { Owner = this };
+        dlg.ShowDialog();
+    }
+
+    private void DownloadsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_observedSelectedItem is not null)
+        {
+            _observedSelectedItem.PropertyChanged -= OnSelectedDownloadPropertyChanged;
+        }
+
+        _observedSelectedItem = _vm.SelectedDownload;
+        if (_observedSelectedItem is not null)
+        {
+            _observedSelectedItem.PropertyChanged += OnSelectedDownloadPropertyChanged;
+        }
+
+        SyncInspectorChecksumUi(_observedSelectedItem);
+    }
+
+    private void OnSelectedDownloadPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(DownloadItemViewModel.ChecksumStatus)
+            or nameof(DownloadItemViewModel.ExpectedChecksum)
+            or nameof(DownloadItemViewModel.ComputedChecksum))
+        {
+            UpdateChecksumBadgeStyle(_observedSelectedItem?.ChecksumStatus ?? ChecksumStatus.None);
+            if (e.PropertyName == nameof(DownloadItemViewModel.ExpectedChecksum) && !InspectorChecksumBox.IsKeyboardFocusWithin)
+            {
+                InspectorChecksumBox.Text = _observedSelectedItem?.ExpectedChecksum ?? string.Empty;
+            }
+        }
+    }
+
+    private void SyncInspectorChecksumUi(DownloadItemViewModel? item)
+    {
+        if (InspectorChecksumBox is null)
+        {
+            return;
+        }
+
+        InspectorChecksumBox.Text = item?.ExpectedChecksum ?? string.Empty;
+        InspectorChecksumStatusText.Text = string.Empty;
+        InspectorChecksumStatusText.Visibility = Visibility.Collapsed;
+        UpdateChecksumBadgeStyle(item?.ChecksumStatus ?? ChecksumStatus.None);
+    }
+
+    private void UpdateChecksumBadgeStyle(ChecksumStatus status)
+    {
+        if (ChecksumBadgeBorder is null || ChecksumBadgeTextBlock is null)
+        {
+            return;
+        }
+
+        switch (status)
+        {
+            case ChecksumStatus.Verified:
+                ChecksumBadgeBorder.SetResourceReference(Border.BackgroundProperty, "SuccessSoftBrush");
+                ChecksumBadgeBorder.SetResourceReference(Border.BorderBrushProperty, "SuccessBrush");
+                ChecksumBadgeTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
+                break;
+            case ChecksumStatus.Mismatch:
+            case ChecksumStatus.Error:
+            case ChecksumStatus.FileMissing:
+                ChecksumBadgeBorder.SetResourceReference(Border.BackgroundProperty, "DangerSoftBrush");
+                ChecksumBadgeBorder.SetResourceReference(Border.BorderBrushProperty, "DangerBrush");
+                ChecksumBadgeTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                break;
+            case ChecksumStatus.Verifying:
+                ChecksumBadgeBorder.SetResourceReference(Border.BackgroundProperty, "InfoSoftBrush");
+                ChecksumBadgeBorder.SetResourceReference(Border.BorderBrushProperty, "InfoBrush");
+                ChecksumBadgeTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "InfoBrush");
+                break;
+            default:
+                ChecksumBadgeBorder.SetResourceReference(Border.BackgroundProperty, "CardElevatedBrush");
+                ChecksumBadgeBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+                ChecksumBadgeTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                break;
+        }
+    }
+
+    private async void InspectorRefreshLink_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedDownload is not null)
+        {
+            await OpenRefreshLinkForItemAsync(_vm.SelectedDownload).ConfigureAwait(true);
+        }
+    }
+
+    private async void CtxRefreshLink_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetSelectedItems().FirstOrDefault() ?? _vm.SelectedDownload;
+        if (item is not null)
+        {
+            await OpenRefreshLinkForItemAsync(item).ConfigureAwait(true);
+        }
+    }
+
+    private async Task OpenRefreshLinkForItemAsync(DownloadItemViewModel item)
+    {
+        try
+        {
+            if (item.IsCompleted)
+            {
+                MessageBox.Show(this, "This download is already completed.", "Refresh Download Link", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            if (!Uri.TryCreate(item.Url, UriKind.Absolute, out var currentUri))
+            {
+                return;
+            }
+
+            var req = new LinkRefreshRequest(item.Id, item.FileName, currentUri, 0, item.DownloadedBytes, item.TotalBytes);
+            var dlg = new RefreshLinkDialog(req);
+            AttachOwnerSafely(dlg);
+            if (dlg.ShowDialog() == true && dlg.Result is not null)
+            {
+                await _vm.Manager.RefreshDownloadLinkAsync(item.Id, dlg.Result.Url, dlg.Result.Headers, autoResume: true)
+                    .ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("RefreshLink", ex.Message, ex);
+            MessageBox.Show(this, $"Could not refresh link: {ex.Message}", "Refresh Download Link", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void CtxVerifyChecksum_Click(object sender, RoutedEventArgs e)
+    {
+        var item = GetSelectedItems().FirstOrDefault();
+        if (item is null)
+        {
+            return;
+        }
+
+        _vm.SelectedDownload = item;
+        _vm.IsDetailsPaneVisible = true;
+        InspectorChecksumBox.Focus();
+        InspectorChecksumBox.SelectAll();
+    }
+
+    private async void InspectorVerifyChecksum_Click(object sender, RoutedEventArgs e)
+    {
+        var item = _vm.SelectedDownload;
+        if (item is null)
+        {
+            return;
+        }
+
+        string raw = InspectorChecksumBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            await _vm.Manager.UpdateExpectedChecksumAsync(item.Id, null).ConfigureAwait(true);
+            InspectorChecksumStatusText.Text = "Expected checksum cleared.";
+            InspectorChecksumStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            InspectorChecksumStatusText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (!ChecksumVerifier.TryParseExpectedChecksum(raw, out _, out string canonical, out _, out string? parseError))
+        {
+            InspectorChecksumStatusText.Text = parseError ?? "Invalid checksum.";
+            InspectorChecksumStatusText.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+            InspectorChecksumStatusText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        InspectorChecksumBox.Text = canonical;
+        if (item.IsCompleted)
+        {
+            var result = await _vm.Manager.VerifyDownloadChecksumAsync(item.Id, canonical).ConfigureAwait(true);
+            InspectorChecksumStatusText.Text = result.Message ?? result.Status.ToString();
+            InspectorChecksumStatusText.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                result.Status == ChecksumStatus.Verified ? "SuccessBrush" : "DangerBrush");
+            InspectorChecksumStatusText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            await _vm.Manager.UpdateExpectedChecksumAsync(item.Id, canonical).ConfigureAwait(true);
+            InspectorChecksumStatusText.Text = "Saved. File will be verified automatically upon completion.";
+            InspectorChecksumStatusText.SetResourceReference(TextBlock.ForegroundProperty, "InfoBrush");
+            InspectorChecksumStatusText.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void CopyComputedChecksum_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_vm.SelectedDownload?.ComputedChecksum))
+        {
+            try
+            {
+                Clipboard.SetText(_vm.SelectedDownload.ComputedChecksum);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void Window_PreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (HasDroppableLinkPayload(e.Data))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+            DropOverlay.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+            DropOverlay.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void Window_DragLeave(object sender, DragEventArgs e)
+    {
+        var pos = e.GetPosition(this);
+        if (pos.X <= 0 || pos.Y <= 0 || pos.X >= ActualWidth || pos.Y >= ActualHeight)
+        {
+            DropOverlay.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void Window_Drop(object sender, DragEventArgs e)
+    {
+        DropOverlay.Visibility = Visibility.Collapsed;
+        var urls = ExtractDroppedUrls(e.Data);
+        if (urls.Count == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        if (urls.Count == 1)
+        {
+            ShowAddDownloadDialog(urls[0]);
+        }
+        else
+        {
+            var dlg = new BatchImportDialog(_vm.Manager, urls) { Owner = this };
+            dlg.ShowDialog();
+        }
+    }
+
+    private static bool HasDroppableLinkPayload(IDataObject data)
+    {
+        return data.GetDataPresent("UniformResourceLocatorW")
+               || data.GetDataPresent("UniformResourceLocator")
+               || data.GetDataPresent(DataFormats.Html)
+               || data.GetDataPresent(DataFormats.UnicodeText)
+               || data.GetDataPresent(DataFormats.Text)
+               || data.GetDataPresent(DataFormats.FileDrop);
+    }
+
+    private static IReadOnlyList<Uri> ExtractDroppedUrls(IDataObject data)
+    {
+        var results = new List<Uri>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddUri(Uri uri)
+        {
+            if (seen.Add(uri.AbsoluteUri))
+            {
+                results.Add(uri);
+            }
+        }
+
+        string? locator = TryReadDataAsString(data, "UniformResourceLocatorW")
+            ?? TryReadDataAsString(data, "UniformResourceLocator");
+        string? html = data.GetDataPresent(DataFormats.Html) ? data.GetData(DataFormats.Html) as string : null;
+        string? text = data.GetDataPresent(DataFormats.UnicodeText)
+            ? data.GetData(DataFormats.UnicodeText) as string
+            : (data.GetDataPresent(DataFormats.Text) ? data.GetData(DataFormats.Text) as string : null);
+
+        foreach (var uri in DragDropUrlParser.ExtractUrls(text, html, locator))
+        {
+            AddUri(uri);
+        }
+
+        if (data.GetDataPresent(DataFormats.FileDrop) && data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            foreach (string file in files)
+            {
+                if (!file.EndsWith(".url", StringComparison.OrdinalIgnoreCase) || !File.Exists(file))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    string content = File.ReadAllText(file);
+                    var uri = DragDropUrlParser.ExtractUrlFromShortcutContent(content);
+                    if (uri is not null)
+                    {
+                        AddUri(uri);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static string? TryReadDataAsString(IDataObject data, string format)
+    {
+        if (!data.GetDataPresent(format))
+        {
+            return null;
+        }
+
+        try
+        {
+            object? raw = data.GetData(format);
+            if (raw is string s)
+            {
+                return s;
+            }
+
+            if (raw is MemoryStream ms)
+            {
+                byte[] bytes = ms.ToArray();
+                return format.EndsWith('W')
+                    ? System.Text.Encoding.Unicode.GetString(bytes)
+                    : System.Text.Encoding.ASCII.GetString(bytes);
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
     }
 
     private async void DownloadsContextMenu_Opening(object sender, ContextMenuEventArgs e)

@@ -561,4 +561,227 @@ public sealed class DownloadEngineIntegrationTests : IDisposable
         Assert.False(File.Exists(dest));
         Assert.False(File.Exists(dest + ".flowpart"));
     }
+
+    [Fact]
+    public async Task LinkRefresh_MidDownload403_InvokesHandlerOnceAndResumesWithNewETag()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(2 * 1024 * 1024, seed: 201);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        int expiredCalls = 0;
+        int refreshCalls = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ETag = "\"old-etag\"",
+            WriteChunkSize = 16_384,
+            DelayBetweenChunksMs = 4,
+            PathResponseOverrides = (path, _) =>
+            {
+                if (path == "/expired.bin")
+                {
+                    int n = Interlocked.Increment(ref expiredCalls);
+                    if (n >= 2)
+                    {
+                        return (403, null, null);
+                    }
+                }
+                else if (path == "/fresh.bin")
+                {
+                    return (0, "\"new-etag\"", null);
+                }
+
+                return null;
+            }
+        });
+
+        var engine = new DownloadEngine();
+        string dest = DestPath("refreshed.bin");
+        var result = await engine.DownloadAsync(new DownloadRequest
+        {
+            Url = server.GetFileUri("/expired.bin"),
+            DestinationPath = dest,
+            InitialConnections = 3,
+            MaxConnections = 4,
+            MinSplitSizeBytes = 256 * 1024,
+            OnLinkRefreshRequestedAsync = (ctx, _) =>
+            {
+                Interlocked.Increment(ref refreshCalls);
+                return ValueTask.FromResult<LinkRefreshResult?>(new LinkRefreshResult(server.GetFileUri("/fresh.bin")));
+            }
+        });
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.Equal(1, refreshCalls);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(dest));
+    }
+
+    [Fact]
+    public async Task LinkRefresh_MismatchedTotalLength_FailsWithResourceChanged()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(1024 * 1024, seed: 202);
+        byte[] shorterPayload = TestPayloadGenerator.CreateDeterministicPayload(512 * 1024, seed: 203);
+        int expiredCalls = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            WriteChunkSize = 16_384,
+            DelayBetweenChunksMs = 4,
+            PathResponseOverrides = (path, _) =>
+            {
+                if (path == "/expired.bin")
+                {
+                    if (Interlocked.Increment(ref expiredCalls) >= 2)
+                    {
+                        return (410, null, null);
+                    }
+                }
+                else if (path == "/wrong.bin")
+                {
+                    return (0, "\"different-size\"", shorterPayload);
+                }
+
+                return null;
+            }
+        });
+
+        var engine = new DownloadEngine();
+        string dest = DestPath("wrong-size-refresh.bin");
+        var result = await engine.DownloadAsync(new DownloadRequest
+        {
+            Url = server.GetFileUri("/expired.bin"),
+            DestinationPath = dest,
+            InitialConnections = 3,
+            MaxConnections = 4,
+            MinSplitSizeBytes = 256 * 1024,
+            OnLinkRefreshRequestedAsync = (_, _) =>
+                ValueTask.FromResult<LinkRefreshResult?>(new LinkRefreshResult(server.GetFileUri("/wrong.bin")))
+        });
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(DownloadErrorCodes.ResourceChanged, result.ErrorCode);
+        Assert.False(File.Exists(dest));
+    }
+
+    [Fact]
+    public async Task Http401_BasicAuth_PromptsOnceAndCompletesWithSha256Match()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(768 * 1024, seed: 204);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        int promptCount = 0;
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            RequiredBasicCredentials = ("alice", "secret42"),
+            AuthRealm = "PrivateArea"
+        });
+
+        var engine = new DownloadEngine();
+        string dest = DestPath("basic-auth.bin");
+        var result = await engine.DownloadAsync(new DownloadRequest
+        {
+            Url = server.GetFileUri("/basic.bin"),
+            DestinationPath = dest,
+            InitialConnections = 2,
+            MaxConnections = 3,
+            MinSplitSizeBytes = 128 * 1024,
+            OnCredentialsRequestedAsync = (ctx, _) =>
+            {
+                Interlocked.Increment(ref promptCount);
+                Assert.Equal("Basic", ctx.AuthScheme);
+                Assert.Equal("PrivateArea", ctx.Realm);
+                return ValueTask.FromResult<CredentialsPromptResult?>(new CredentialsPromptResult("alice", "secret42"));
+            }
+        });
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.Equal(1, promptCount);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(dest));
+    }
+
+    [Fact]
+    public async Task Http401_DigestAuth_AuthenticatesWithCredentialsAndMatchesSha256()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(768 * 1024, seed: 205);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            RequiredDigestCredentials = ("bob", "digestPass!")
+        });
+
+        var engine = new DownloadEngine();
+        string dest = DestPath("digest-auth.bin");
+        var result = await engine.DownloadAsync(new DownloadRequest
+        {
+            Url = server.GetFileUri("/digest.bin"),
+            DestinationPath = dest,
+            InitialConnections = 2,
+            MaxConnections = 3,
+            MinSplitSizeBytes = 128 * 1024,
+            Credentials = new System.Net.NetworkCredential("bob", "digestPass!")
+        });
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(dest));
+    }
+
+    [Fact]
+    public async Task ProbeMetadataDetailedAsync_Reports401AndSupportsManualProxy()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(64 * 1024, seed: 206);
+        await using var authServer = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            RequiredBasicCredentials = ("user", "pw"),
+            AuthRealm = "Vault"
+        });
+        await using var proxyServer = new LocalHttpProxyServer();
+        await using var openServer = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ContentDispositionFileName = "manual-proxy.bin"
+        });
+
+        var engine = new DownloadEngine();
+        var authProbe = await engine.ProbeMetadataDetailedAsync(authServer.GetFileUri("/secure.bin"));
+        Assert.Equal(401, authProbe.StatusCode);
+        Assert.Equal("Basic", authProbe.AuthScheme);
+        Assert.Equal("Vault", authProbe.Realm);
+        Assert.Null(authProbe.Metadata);
+
+        var proxiedProbe = await engine.ProbeMetadataDetailedAsync(
+            openServer.GetFileUri("/dl/42"),
+            ProxyConfig.Http("127.0.0.1", proxyServer.Port));
+        Assert.Equal(206, proxiedProbe.StatusCode);
+        Assert.NotNull(proxiedProbe.Metadata);
+        Assert.Equal("manual-proxy.bin", proxiedProbe.Metadata!.SuggestedFileName);
+        Assert.True(proxyServer.ProxiedRequestCount > 0);
+    }
+
+    [Fact]
+    public async Task ExtensionlessShortPlainTextError_SucceedsWithWarning()
+    {
+        byte[] payload = System.Text.Encoding.UTF8.GetBytes("access denied - token expired");
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            SupportsRange = false,
+            ContentType = "text/plain"
+        });
+
+        var engine = new DownloadEngine();
+        string dest = DestPath("extless-warning");
+        var result = await engine.DownloadAsync(new DownloadRequest
+        {
+            Url = server.GetFileUri("/get/123"),
+            DestinationPath = dest
+        });
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.False(string.IsNullOrWhiteSpace(result.Warning));
+    }
 }

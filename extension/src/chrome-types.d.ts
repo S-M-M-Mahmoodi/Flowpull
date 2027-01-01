@@ -20,6 +20,12 @@ declare namespace chrome {
         ) => boolean | void
       ): void;
     };
+    const onInstalled: {
+      addListener(callback: () => void): void;
+    };
+    const onStartup: {
+      addListener(callback: () => void): void;
+    };
   }
 
   namespace storage {
@@ -99,7 +105,30 @@ declare namespace chrome {
     interface Tab {
       id?: number;
       url?: string;
+      incognito?: boolean;
     }
     function get(tabId: number, callback: (tab: Tab) => void): void;
+  }
+
+  namespace contextMenus {
+    type ContextType = "all" | "page" | "frame" | "selection" | "link" | "editable" | "image" | "video" | "audio";
+    interface CreateProperties {
+      id: string;
+      title: string;
+      contexts: ContextType[];
+      targetUrlPatterns?: string[];
+    }
+    interface OnClickData {
+      menuItemId: string | number;
+      linkUrl?: string;
+      srcUrl?: string;
+      pageUrl?: string;
+      frameUrl?: string;
+    }
+    function create(properties: CreateProperties, callback?: () => void): void;
+    function removeAll(callback?: () => void): void;
+    const onClicked: {
+      addListener(callback: (info: OnClickData, tab?: tabs.Tab) => void): void;
+    };
   }
 }
