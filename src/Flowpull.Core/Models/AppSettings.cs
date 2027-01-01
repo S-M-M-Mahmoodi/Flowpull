@@ -28,6 +28,7 @@ public sealed record AppSettings
     public bool StartMinimizedToTray { get; init; }
     public bool CloseToTray { get; init; } = true;
     public bool AutoStartOnWindowsBoot { get; init; }
+    public bool AutoResumeInterruptedOnStartup { get; init; } = true;
     public bool CheckUpdatesOnStartup { get; init; } = true;
     public ProxyConfig DefaultProxy { get; init; } = ProxyConfig.System;
 

@@ -105,7 +105,8 @@ public partial class QueuesSchedulerDialog : Window
             startTime,
             stopTime,
             mask,
-            action);
+            action,
+            _selectedQueue?.IsManuallyStopped ?? false);
 
         await _manager.Store.UpsertQueueAsync(updated).ConfigureAwait(true);
         await ReloadAsync(updated.Id).ConfigureAwait(true);
@@ -118,7 +119,7 @@ public partial class QueuesSchedulerDialog : Window
             return;
         }
 
-        await _manager.Store.DeleteQueueAsync(_selectedQueue.Id).ConfigureAwait(true);
+        await _manager.DeleteQueueAsync(_selectedQueue.Id).ConfigureAwait(true);
         await ReloadAsync().ConfigureAwait(true);
     }
 

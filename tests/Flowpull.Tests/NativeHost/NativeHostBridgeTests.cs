@@ -148,16 +148,17 @@ public sealed class NativeHostBridgeTests
         }, pipeName);
         server.Start();
 
-        string hostExe = Path.Combine(AppContext.BaseDirectory, "Flowpull.NativeHost.exe");
+        string binaryName = OperatingSystem.IsWindows() ? "Flowpull.NativeHost.exe" : "Flowpull.NativeHost";
+        string hostExe = Path.Combine(AppContext.BaseDirectory, binaryName);
         if (!File.Exists(hostExe))
         {
             hostExe = Path.GetFullPath(Path.Combine(
                 AppContext.BaseDirectory,
                 "..", "..", "..", "..", "..",
-                "src", "Flowpull.NativeHost", "bin", "Debug", "net10.0", "Flowpull.NativeHost.exe"));
+                "src", "Flowpull.NativeHost", "bin", "Debug", "net10.0", binaryName));
         }
 
-        Assert.True(File.Exists(hostExe), $"Could not locate Flowpull.NativeHost.exe at {hostExe}");
+        Assert.True(File.Exists(hostExe), $"Could not locate {binaryName} at {hostExe}");
 
         using var proc = Process.Start(new ProcessStartInfo
         {

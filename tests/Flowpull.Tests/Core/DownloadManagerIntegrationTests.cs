@@ -1,6 +1,7 @@
 using Flowpull.Core;
 using Flowpull.Core.Models;
 using Flowpull.Core.Persistence;
+using Flowpull.Engine;
 using Flowpull.Engine.Models;
 using Flowpull.TestServer;
 
@@ -230,5 +231,208 @@ public sealed class DownloadManagerIntegrationTests : IDisposable
 
         var final = await manager.GetJobAsync(jobId);
         throw new TimeoutException($"Timed out waiting for status {expected}. Current: {final?.Status}, Error: {final?.ErrorMessage}");
+    }
+
+    [Fact]
+    public async Task AutoResumeOnStartup_RespectsInactiveScheduleWindowAndStartsWhenWindowOpens()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(128 * 1024, seed: 301);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior { Payload = payload });
+
+        var schedQueue = new DownloadQueue(
+            Guid.NewGuid(), "Scheduled Night", 2, IsDefault: false,
+            ScheduleEnabled: true,
+            ScheduleStartTime: new TimeOnly(2, 0),
+            ScheduleStopTime: new TimeOnly(7, 0));
+
+        Guid jobId;
+        await using (var store1 = new FlowpullDbStore(_dbPath, _tempDir))
+        {
+            await store1.InitializeAsync();
+            await store1.UpsertQueueAsync(schedQueue);
+            await store1.SaveSettingsAsync(new AppSettings
+            {
+                DefaultDownloadDirectory = _tempDir,
+                AutoResumeInterruptedOnStartup = true
+            });
+
+            var cat = (await store1.GetAllCategoriesAsync()).First(c => c.IsDefault);
+            var now = DateTimeOffset.UtcNow;
+            var interruptedJob = new DownloadJob(
+                Guid.NewGuid(), server.GetFileUri("/sched-auto.bin"), null,
+                Path.Combine(_tempDir, "sched-auto.bin"), Path.Combine(_tempDir, "sched-auto.bin.flowpart"), "sched-auto.bin",
+                cat.Id, schedQueue.Id, DownloadStatus.Downloading, null, 0, false,
+                null, null, null, new Dictionary<string, string>(), ProxyConfig.Direct, false, 2, 0,
+                null, null, now, now, null, 1);
+            await store1.InsertDownloadAsync(interruptedJob);
+            jobId = interruptedJob.Id;
+        }
+
+        // Restart OUTSIDE the 02:00-07:00 schedule window (at 12:00 UTC) with AutoResumeInterruptedOnStartup = true.
+        var fakeClock = new MutableUtcTimeProvider(new DateTimeOffset(2027, 1, 4, 12, 0, 0, TimeSpan.Zero));
+        await using var store2 = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager2 = new DownloadManager(store2, fakeClock);
+        await manager2.InitializeAsync(autoResumeInterrupted: null, startScheduler: false);
+
+        await Task.Delay(250);
+        var outsideJob = await manager2.GetJobAsync(jobId);
+        Assert.NotNull(outsideJob);
+        Assert.Equal(DownloadStatus.Queued, outsideJob!.Status);
+
+        // Move clock INSIDE schedule window and trigger scheduler evaluation -> now it runs and completes!
+        fakeClock.SetUtcNow(new DateTimeOffset(2027, 1, 4, 3, 0, 0, TimeSpan.Zero));
+        await manager2.Scheduler.EvaluateOnceAsync();
+        await manager2.DispatchQueuesAsync();
+
+        var completed = await WaitForStatusAsync(manager2, jobId, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(DownloadStatus.Completed, completed.Status);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+    }
+
+    [Fact]
+    public async Task ScheduledStart_OnlyResumesSchedulePausedJobsAndNeverUserPaused()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(64 * 1024, seed: 302);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior { Payload = payload });
+        var clock = new MutableUtcTimeProvider(new DateTimeOffset(2027, 1, 4, 3, 0, 0, TimeSpan.Zero));
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store, clock);
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var queue = new DownloadQueue(
+            Guid.NewGuid(), "Night Only", 2, false,
+            ScheduleEnabled: true,
+            ScheduleStartTime: new TimeOnly(2, 0),
+            ScheduleStopTime: new TimeOnly(7, 0));
+        await store.UpsertQueueAsync(queue);
+
+        var userPaused = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/user-paused.bin"),
+            QueueId = queue.Id,
+            StartImmediately = false
+        });
+        await store.UpdateDownloadAsync(userPaused with { PauseReason = PauseReason.User });
+
+        var schedPaused = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/sched-paused.bin"),
+            QueueId = queue.Id,
+            StartImmediately = false
+        });
+        await store.UpdateDownloadAsync(schedPaused with { PauseReason = PauseReason.Schedule });
+
+        await manager.StartQueueAsync(queue.Id, triggeredBySchedule: true);
+
+        var doneSched = await WaitForStatusAsync(manager, schedPaused.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal(DownloadStatus.Completed, doneSched.Status);
+
+        var stillUserPaused = await manager.GetJobAsync(userPaused.Id);
+        Assert.Equal(DownloadStatus.Paused, stillUserPaused!.Status);
+        Assert.Equal(PauseReason.User, stillUserPaused.PauseReason);
+    }
+
+    [Fact]
+    public async Task ResumeAllAsync_SkipsFailedJobsAndManualStopPersistsAcrossRestart()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(64 * 1024, seed: 303);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior { Payload = payload });
+
+        Guid queueId;
+        Guid pausedId;
+        Guid failedId;
+
+        await using (var store1 = new FlowpullDbStore(_dbPath, _tempDir))
+        await using (var manager1 = new DownloadManager(store1))
+        {
+            await manager1.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+            var customQueue = new DownloadQueue(Guid.NewGuid(), "Hold Queue", 2);
+            await store1.UpsertQueueAsync(customQueue);
+            queueId = customQueue.Id;
+
+            var paused = await manager1.AddDownloadAsync(new AddDownloadOptions
+            {
+                Url = server.GetFileUri("/p.bin"),
+                QueueId = queueId,
+                StartImmediately = false
+            });
+            pausedId = paused.Id;
+
+            var failed = await manager1.AddDownloadAsync(new AddDownloadOptions
+            {
+                Url = server.GetFileUri("/f.bin"),
+                QueueId = queueId,
+                StartImmediately = false
+            });
+            failedId = failed.Id;
+            await store1.UpdateDownloadAsync(failed with { Status = DownloadStatus.Failed, ErrorCode = DownloadErrorCodes.HttpError });
+
+            await manager1.StopQueueAsync(queueId, triggeredBySchedule: false);
+        }
+
+        // After restart, queue remains manually stopped.
+        await using (var store2 = new FlowpullDbStore(_dbPath, _tempDir))
+        await using (var manager2 = new DownloadManager(store2))
+        {
+            await manager2.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+            var q = await store2.GetQueueAsync(queueId);
+            Assert.True(q!.IsManuallyStopped);
+
+            await manager2.ResumeAllAsync();
+            var donePaused = await WaitForStatusAsync(manager2, pausedId, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+            Assert.Equal(DownloadStatus.Completed, donePaused.Status);
+
+            var stillFailed = await manager2.GetJobAsync(failedId);
+            Assert.Equal(DownloadStatus.Failed, stillFailed!.Status);
+        }
+    }
+
+    [Fact]
+    public async Task ContentDisposition_AutoRenamesExtensionlessUrlAndClassifiesFilesystemErrors()
+    {
+        byte[] payload = TestPayloadGenerator.CreateDeterministicPayload(128 * 1024, seed: 304);
+        string expectedHash = TestPayloadGenerator.ComputeSha256Hex(payload);
+        await using var server = new FaultyHttpTestServer(new TestServerBehavior
+        {
+            Payload = payload,
+            ContentType = "application/pdf",
+            ContentDispositionFileName = "report.pdf"
+        });
+
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await using var manager = new DownloadManager(store);
+        await manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: false);
+
+        var probed = await manager.Engine.ProbeMetadataAsync(server.GetFileUri("/get/42"));
+        Assert.NotNull(probed);
+        Assert.Equal("report.pdf", probed!.SuggestedFileName);
+        Assert.Equal(payload.Length, probed.TotalLength);
+        Assert.True(probed.SupportsRange);
+
+        var job = await manager.AddDownloadAsync(new AddDownloadOptions
+        {
+            Url = server.GetFileUri("/get/42"),
+            StartImmediately = true
+        });
+        var completed = await WaitForStatusAsync(manager, job.Id, DownloadStatus.Completed, TimeSpan.FromSeconds(15));
+        Assert.Equal("report.pdf", completed.FileName);
+        Assert.EndsWith("report.pdf", completed.DestinationPath, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(expectedHash, TestPayloadGenerator.ComputeSha256Hex(completed.DestinationPath));
+
+        // Verify error classification
+        Assert.Equal(DownloadErrorCodes.AccessDenied, DownloadEngine.ClassifyExceptionErrorCode(new UnauthorizedAccessException()));
+        Assert.Equal(DownloadErrorCodes.InvalidPath, DownloadEngine.ClassifyExceptionErrorCode(new PathTooLongException()));
+        var diskFullEx = new IOException("There is not enough space on the disk.") { HResult = unchecked((int)0x80070070) };
+        Assert.Equal(DownloadErrorCodes.DiskFull, DownloadEngine.ClassifyExceptionErrorCode(diskFullEx));
+    }
+
+    private sealed class MutableUtcTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void SetUtcNow(DateTimeOffset value) => _now = value;
     }
 }

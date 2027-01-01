@@ -31,6 +31,7 @@ public partial class SettingsDialog : Window
         var s = await _manager.Store.GetSettingsAsync().ConfigureAwait(true);
         DefaultDirTextBox.Text = s.DefaultDownloadDirectory;
         ShowAddOnBrowserCaptureCheck.IsChecked = s.ShowAddDialogOnBrowserCapture;
+        AutoResumeCheck.IsChecked = s.AutoResumeInterruptedOnStartup;
         ShowProgressCheck.IsChecked = s.ShowProgressDialogOnStart;
         StartMinimizedCheck.IsChecked = s.StartMinimizedToTray;
         CloseToTrayCheck.IsChecked = s.CloseToTray;
@@ -127,6 +128,7 @@ public partial class SettingsDialog : Window
             ClipboardMonitorEnabled = ClipboardEnabledCheck.IsChecked == true,
             ClipboardExtensions = exts.Count > 0 ? exts : AppSettings.DefaultClipboardExtensions,
             ShowAddDialogOnBrowserCapture = ShowAddOnBrowserCaptureCheck.IsChecked == true,
+            AutoResumeInterruptedOnStartup = AutoResumeCheck.IsChecked == true,
             ShowProgressDialogOnStart = ShowProgressCheck.IsChecked == true,
             StartMinimizedToTray = StartMinimizedCheck.IsChecked == true,
             CloseToTray = CloseToTrayCheck.IsChecked == true,

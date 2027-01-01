@@ -119,11 +119,11 @@ public sealed class QueueScheduler : IAsyncDisposable
 
                 if (isActive && !wasActive)
                 {
-                    await _controller.StartQueueAsync(queue.Id, cancellationToken).ConfigureAwait(false);
+                    await _controller.StartQueueAsync(queue.Id, triggeredBySchedule: true, cancellationToken).ConfigureAwait(false);
                 }
                 else if (!isActive && wasActive && queue.StopAction == QueueStopAction.Pause)
                 {
-                    await _controller.StopQueueAsync(queue.Id, cancellationToken).ConfigureAwait(false);
+                    await _controller.StopQueueAsync(queue.Id, triggeredBySchedule: true, cancellationToken).ConfigureAwait(false);
                 }
             }
 

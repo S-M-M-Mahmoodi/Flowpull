@@ -30,12 +30,12 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
 {
     private readonly FlowpullDbStore _store;
     private readonly DownloadEngine _engine;
+    private readonly TimeProvider _timeProvider;
     private readonly DownloadEngineOptions? _engineOverrides;
     private readonly SemaphoreSlim _dispatchGate = new(1, 1);
 
     private readonly ConcurrentDictionary<Guid, ActiveExecution> _activeExecutions = new();
     private readonly ConcurrentDictionary<Guid, double> _liveSpeeds = new();
-    private readonly ConcurrentDictionary<Guid, bool> _stoppedQueues = new();
 
     private int _nextSortOrder;
     private bool _isShuttingDown;
@@ -46,13 +46,15 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         DownloadEngineOptions? engineOverrides = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _engineOverrides = engineOverrides;
         GlobalRateLimiter = new ByteRateLimiter(0);
         _engine = new DownloadEngine(GlobalRateLimiter);
-        Scheduler = new QueueScheduler(_store, this, timeProvider);
+        Scheduler = new QueueScheduler(_store, this, _timeProvider);
     }
 
     public FlowpullDbStore Store => _store;
+    public DownloadEngine Engine => _engine;
     public ByteRateLimiter GlobalRateLimiter { get; }
     public QueueScheduler Scheduler { get; }
 
@@ -63,7 +65,7 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
     public event EventHandler<double>? AggregateSpeedUpdated;
 
     public async Task InitializeAsync(
-        bool autoResumeInterrupted = false,
+        bool? autoResumeInterrupted = null,
         bool startScheduler = true,
         CancellationToken cancellationToken = default)
     {
@@ -71,7 +73,8 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         var settings = await _store.GetSettingsAsync(cancellationToken).ConfigureAwait(false);
         GlobalRateLimiter.UpdateLimit(settings.GlobalRateLimitBytesPerSecond);
 
-        await _store.RecoverInterruptedDownloadsAsync(autoResumeInterrupted, cancellationToken).ConfigureAwait(false);
+        bool shouldAutoResume = autoResumeInterrupted ?? settings.AutoResumeInterruptedOnStartup;
+        await _store.RecoverInterruptedDownloadsAsync(shouldAutoResume, cancellationToken).ConfigureAwait(false);
 
         var existing = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
         _nextSortOrder = existing.Count == 0 ? 1 : existing.Max(j => j.SortOrder) + 1;
@@ -156,11 +159,16 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             return;
         }
 
-        _stoppedQueues.TryRemove(job.QueueId, out _);
+        var queue = await _store.GetQueueAsync(job.QueueId, cancellationToken).ConfigureAwait(false);
+        if (queue is not null && queue.IsManuallyStopped)
+        {
+            await _store.UpsertQueueAsync(queue with { IsManuallyStopped = false }, cancellationToken).ConfigureAwait(false);
+        }
 
         var updated = job with
         {
             Status = DownloadStatus.Queued,
+            PauseReason = PauseReason.None,
             ErrorCode = null,
             ErrorMessage = null,
             UpdatedUtc = DateTimeOffset.UtcNow
@@ -173,11 +181,112 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
     public async Task RetryAsync(Guid downloadId, CancellationToken cancellationToken = default) =>
         await StartOrResumeAsync(downloadId, cancellationToken).ConfigureAwait(false);
 
-    public async Task PauseAsync(Guid downloadId, CancellationToken cancellationToken = default)
+    public async Task RestartDownloadAsync(Guid downloadId, CancellationToken cancellationToken = default)
     {
         if (_activeExecutions.TryGetValue(downloadId, out var active))
         {
             active.UserPaused = true;
+            active.PauseReason = PauseReason.User;
+            await active.Cts.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await active.Task.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
+        if (job is null)
+        {
+            return;
+        }
+
+        TryDeleteFile(job.TempFilePath);
+        await _store.SaveSegmentsAsync(downloadId, [], cancellationToken).ConfigureAwait(false);
+
+        var queue = await _store.GetQueueAsync(job.QueueId, cancellationToken).ConfigureAwait(false);
+        if (queue is not null && queue.IsManuallyStopped)
+        {
+            await _store.UpsertQueueAsync(queue with { IsManuallyStopped = false }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var reset = job with
+        {
+            FinalUrl = null,
+            Status = DownloadStatus.Queued,
+            PauseReason = PauseReason.None,
+            TotalBytes = null,
+            DownloadedBytes = 0,
+            SupportsRange = false,
+            ETag = null,
+            LastModified = null,
+            ContentType = null,
+            ErrorCode = null,
+            ErrorMessage = null,
+            CompletedUtc = null,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+
+        await _store.UpdateDownloadAsync(reset, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, reset);
+        await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task MoveDownloadToQueueAsync(Guid downloadId, Guid targetQueueId, CancellationToken cancellationToken = default)
+    {
+        var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
+        var targetQueue = await _store.GetQueueAsync(targetQueueId, cancellationToken).ConfigureAwait(false);
+        if (job is null || targetQueue is null || job.QueueId == targetQueueId)
+        {
+            return;
+        }
+
+        if (_activeExecutions.TryGetValue(downloadId, out var active))
+        {
+            active.QueueId = targetQueueId;
+        }
+
+        var updated = job with { QueueId = targetQueueId, UpdatedUtc = DateTimeOffset.UtcNow };
+        await _store.UpdateDownloadAsync(updated, cancellationToken).ConfigureAwait(false);
+        JobUpdated?.Invoke(this, updated);
+        await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task DeleteQueueAsync(Guid queueId, CancellationToken cancellationToken = default)
+    {
+        await _store.DeleteQueueAsync(queueId, cancellationToken).ConfigureAwait(false);
+        var defaultQueue = (await _store.GetAllQueuesAsync(cancellationToken).ConfigureAwait(false))
+            .FirstOrDefault(q => q.IsDefault);
+
+        if (defaultQueue is not null)
+        {
+            foreach (var active in _activeExecutions.Values.Where(a => a.QueueId == queueId))
+            {
+                active.QueueId = defaultQueue.Id;
+            }
+
+            var reassigned = (await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false))
+                .Where(j => j.QueueId == defaultQueue.Id);
+            foreach (var job in reassigned)
+            {
+                JobUpdated?.Invoke(this, job);
+            }
+        }
+
+        await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task PauseAsync(Guid downloadId, CancellationToken cancellationToken = default) =>
+        PauseAsync(downloadId, PauseReason.User, cancellationToken);
+
+    public async Task PauseAsync(Guid downloadId, PauseReason reason, CancellationToken cancellationToken = default)
+    {
+        if (_activeExecutions.TryGetValue(downloadId, out var active))
+        {
+            active.UserPaused = true;
+            active.PauseReason = reason;
             await active.Cts.CancelAsync().ConfigureAwait(false);
             try
             {
@@ -193,7 +302,12 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
         if (job is not null && job.Status is DownloadStatus.Queued or DownloadStatus.Probing or DownloadStatus.Downloading)
         {
-            var paused = job with { Status = DownloadStatus.Paused, UpdatedUtc = DateTimeOffset.UtcNow };
+            var paused = job with
+            {
+                Status = DownloadStatus.Paused,
+                PauseReason = reason,
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
             await _store.UpdateDownloadAsync(paused, cancellationToken).ConfigureAwait(false);
             JobUpdated?.Invoke(this, paused);
         }
@@ -204,17 +318,29 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
         foreach (var job in jobs.Where(j => j.Status is DownloadStatus.Queued or DownloadStatus.Probing or DownloadStatus.Downloading))
         {
-            await PauseAsync(job.Id, cancellationToken).ConfigureAwait(false);
+            await PauseAsync(job.Id, PauseReason.User, cancellationToken).ConfigureAwait(false);
         }
     }
 
     public async Task ResumeAllAsync(CancellationToken cancellationToken = default)
     {
-        _stoppedQueues.Clear();
-        var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var job in jobs.Where(j => j.Status is DownloadStatus.Paused or DownloadStatus.Failed))
+        var queues = await _store.GetAllQueuesAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var q in queues.Where(q => q.IsManuallyStopped))
         {
-            var updated = job with { Status = DownloadStatus.Queued, ErrorCode = null, ErrorMessage = null, UpdatedUtc = DateTimeOffset.UtcNow };
+            await _store.UpsertQueueAsync(q with { IsManuallyStopped = false }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var job in jobs.Where(j => j.Status == DownloadStatus.Paused))
+        {
+            var updated = job with
+            {
+                Status = DownloadStatus.Queued,
+                PauseReason = PauseReason.None,
+                ErrorCode = null,
+                ErrorMessage = null,
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
             await _store.UpdateDownloadAsync(updated, cancellationToken).ConfigureAwait(false);
             JobUpdated?.Invoke(this, updated);
         }
@@ -252,13 +378,41 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task StartQueueAsync(Guid queueId, CancellationToken cancellationToken = default)
+    public async Task StartQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default)
     {
-        _stoppedQueues.TryRemove(queueId, out _);
+        var queue = await _store.GetQueueAsync(queueId, cancellationToken).ConfigureAwait(false);
+        if (queue is null)
+        {
+            return;
+        }
+
+        if (triggeredBySchedule)
+        {
+            if (queue.IsManuallyStopped)
+            {
+                return;
+            }
+        }
+        else if (queue.IsManuallyStopped)
+        {
+            await _store.UpsertQueueAsync(queue with { IsManuallyStopped = false }, cancellationToken).ConfigureAwait(false);
+        }
+
         var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
         foreach (var job in jobs.Where(j => j.QueueId == queueId && j.Status == DownloadStatus.Paused))
         {
-            var queued = job with { Status = DownloadStatus.Queued, UpdatedUtc = DateTimeOffset.UtcNow };
+            // When triggered by schedule, never override downloads paused manually by the user.
+            if (triggeredBySchedule && job.PauseReason != PauseReason.Schedule)
+            {
+                continue;
+            }
+
+            var queued = job with
+            {
+                Status = DownloadStatus.Queued,
+                PauseReason = PauseReason.None,
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
             await _store.UpdateDownloadAsync(queued, cancellationToken).ConfigureAwait(false);
             JobUpdated?.Invoke(this, queued);
         }
@@ -266,13 +420,19 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         await DispatchQueuesAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task StopQueueAsync(Guid queueId, CancellationToken cancellationToken = default)
+    public async Task StopQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default)
     {
-        _stoppedQueues[queueId] = true;
+        var queue = await _store.GetQueueAsync(queueId, cancellationToken).ConfigureAwait(false);
+        if (queue is not null && !triggeredBySchedule && !queue.IsManuallyStopped)
+        {
+            await _store.UpsertQueueAsync(queue with { IsManuallyStopped = true }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var pauseReason = triggeredBySchedule ? PauseReason.Schedule : PauseReason.User;
         var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
         foreach (var job in jobs.Where(j => j.QueueId == queueId && j.Status is DownloadStatus.Probing or DownloadStatus.Downloading))
         {
-            await PauseAsync(job.Id, cancellationToken).ConfigureAwait(false);
+            await PauseAsync(job.Id, pauseReason, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -300,13 +460,19 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
 
     public async Task UpdatePerDownloadRateLimitAsync(Guid downloadId, long bytesPerSecond, CancellationToken cancellationToken = default)
     {
+        long normalized = Math.Max(0, bytesPerSecond);
+        if (_activeExecutions.TryGetValue(downloadId, out var active))
+        {
+            active.PerDownloadLimiter.UpdateLimit(normalized);
+        }
+
         var job = await _store.GetDownloadAsync(downloadId, cancellationToken).ConfigureAwait(false);
         if (job is null)
         {
             return;
         }
 
-        var updated = job with { PerDownloadRateLimitBytesPerSecond = Math.Max(0, bytesPerSecond), UpdatedUtc = DateTimeOffset.UtcNow };
+        var updated = job with { PerDownloadRateLimitBytesPerSecond = normalized, UpdatedUtc = DateTimeOffset.UtcNow };
         await _store.UpdateDownloadAsync(updated, cancellationToken).ConfigureAwait(false);
         JobUpdated?.Invoke(this, updated);
     }
@@ -339,9 +505,16 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
             var jobs = await _store.GetAllDownloadsAsync(cancellationToken).ConfigureAwait(false);
             var settings = await _store.GetSettingsAsync(cancellationToken).ConfigureAwait(false);
 
+            DateTimeOffset localNow = _timeProvider.GetLocalNow();
+
             foreach (var queue in queues)
             {
-                if (_stoppedQueues.ContainsKey(queue.Id))
+                if (queue.IsManuallyStopped)
+                {
+                    continue;
+                }
+
+                if (queue.ScheduleEnabled && !QueueScheduler.IsWindowActive(queue, localNow))
                 {
                     continue;
                 }
@@ -362,7 +535,7 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
 
                 foreach (var job in candidates)
                 {
-                    var active = new ActiveExecution(job.QueueId);
+                    var active = new ActiveExecution(job.QueueId, job.PerDownloadRateLimitBytesPerSecond);
                     if (!_activeExecutions.TryAdd(job.Id, active))
                     {
                         active.Cts.Dispose();
@@ -383,13 +556,25 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
     {
         try
         {
+            object stateGate = new();
             var current = job with
             {
                 Status = DownloadStatus.Probing,
+                PauseReason = PauseReason.None,
                 ErrorCode = null,
                 ErrorMessage = null,
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
+
+            DownloadJob UpdateCurrent(Func<DownloadJob, DownloadJob> updater)
+            {
+                lock (stateGate)
+                {
+                    current = updater(current);
+                    return current;
+                }
+            }
+
             await _store.UpdateDownloadAsync(current, CancellationToken.None).ConfigureAwait(false);
             JobUpdated?.Invoke(this, current);
 
@@ -408,6 +593,7 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 InitialConnections = Math.Min(settings.DefaultInitialConnections, job.MaxConnections),
                 MinSplitSizeBytes = _engineOverrides?.MinSplitSizeBytes ?? settings.MinSplitSizeBytes,
                 PerDownloadRateLimitBytesPerSecond = job.PerDownloadRateLimitBytesPerSecond,
+                PerDownloadRateLimiter = active.PerDownloadLimiter,
                 StallTimeout = _engineOverrides?.StallTimeout ?? TimeSpan.FromSeconds(8),
                 AdaptiveEvaluationInterval = _engineOverrides?.AdaptiveEvaluationInterval ?? TimeSpan.FromSeconds(2),
                 InitialBackoff = _engineOverrides?.InitialBackoff ?? TimeSpan.FromMilliseconds(250),
@@ -419,28 +605,37 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 {
                     await _store.SaveSegmentsAsync(job.Id, segments, CancellationToken.None).ConfigureAwait(false);
                     long downloaded = segments.Sum(s => s.Downloaded);
-                    current = current with
+                    var snapshot = UpdateCurrent(c => c with
                     {
-                        FinalUrl = metadata?.FinalUrl ?? current.FinalUrl,
-                        TotalBytes = metadata?.TotalLength ?? current.TotalBytes,
-                        SupportsRange = metadata?.SupportsRange ?? current.SupportsRange,
-                        ETag = metadata?.ETag ?? current.ETag,
-                        LastModified = metadata?.LastModified ?? current.LastModified,
-                        ContentType = metadata?.ContentType ?? current.ContentType,
+                        FinalUrl = metadata?.FinalUrl ?? c.FinalUrl,
+                        TotalBytes = metadata?.TotalLength ?? c.TotalBytes,
+                        SupportsRange = metadata?.SupportsRange ?? c.SupportsRange,
+                        ETag = metadata?.ETag ?? c.ETag,
+                        LastModified = metadata?.LastModified ?? c.LastModified,
+                        ContentType = metadata?.ContentType ?? c.ContentType,
                         DownloadedBytes = downloaded,
                         UpdatedUtc = DateTimeOffset.UtcNow
-                    };
-                    await _store.UpdateDownloadAsync(current, CancellationToken.None).ConfigureAwait(false);
+                    });
+                    await _store.UpdateDownloadAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
                 }
             };
 
             var progress = new Progress<DownloadProgressSnapshot>(snap =>
             {
                 _liveSpeeds[job.Id] = snap.BytesPerSecond;
-                if (snap.State == DownloadEngineState.Downloading && current.Status != DownloadStatus.Downloading)
+                DownloadJob? transitioned = null;
+                lock (stateGate)
                 {
-                    current = current with { Status = DownloadStatus.Downloading, TotalBytes = snap.TotalBytes ?? current.TotalBytes, UpdatedUtc = DateTimeOffset.UtcNow };
-                    JobUpdated?.Invoke(this, current);
+                    if (snap.State == DownloadEngineState.Downloading && current.Status != DownloadStatus.Downloading)
+                    {
+                        current = current with { Status = DownloadStatus.Downloading, TotalBytes = snap.TotalBytes ?? current.TotalBytes, UpdatedUtc = DateTimeOffset.UtcNow };
+                        transitioned = current;
+                    }
+                }
+
+                if (transitioned is not null)
+                {
+                    JobUpdated?.Invoke(this, transitioned);
                 }
 
                 ProgressUpdated?.Invoke(this, snap);
@@ -456,61 +651,116 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
 
             if (result.Succeeded)
             {
-                current = current with
+                string finalFileName = current.FileName;
+                string finalDestPath = current.DestinationPath;
+                string finalTempPath = current.TempFilePath;
+                Guid finalCategoryId = current.CategoryId;
+
+                string? suggested = result.Metadata?.SuggestedFileName;
+                if (!string.IsNullOrWhiteSpace(suggested) &&
+                    ShouldApplySuggestedFileName(current.FileName, suggested))
                 {
-                    FinalUrl = result.Metadata?.FinalUrl ?? current.FinalUrl,
+                    try
+                    {
+                        string cleanedSuggested = DetermineFileName(job.Url, suggested);
+                        string? dir = Path.GetDirectoryName(current.DestinationPath);
+                        if (!string.IsNullOrWhiteSpace(dir))
+                        {
+                            var existingPaths = (await _store.GetAllDownloadsAsync(CancellationToken.None).ConfigureAwait(false))
+                                .Where(j => j.Id != job.Id)
+                                .Select(j => j.DestinationPath);
+                            string newDest = EnsureUniqueDestinationPath(dir, cleanedSuggested, existingPaths);
+                            if (File.Exists(current.DestinationPath))
+                            {
+                                File.Move(current.DestinationPath, newDest, overwrite: true);
+                                finalDestPath = newDest;
+                                finalFileName = Path.GetFileName(newDest);
+                                finalTempPath = newDest + ".flowpart";
+
+                                var categories = await _store.GetAllCategoriesAsync(CancellationToken.None).ConfigureAwait(false);
+                                var currentCat = categories.FirstOrDefault(c => c.Id == current.CategoryId);
+                                if (currentCat is null || currentCat.IsDefault)
+                                {
+                                    finalCategoryId = ResolveCategory(null, finalFileName, categories).Id;
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Keep original path if rename fails on disk.
+                    }
+                }
+
+                UpdateCurrent(c => c with
+                {
+                    FileName = finalFileName,
+                    DestinationPath = finalDestPath,
+                    TempFilePath = finalTempPath,
+                    CategoryId = finalCategoryId,
+                    FinalUrl = result.Metadata?.FinalUrl ?? c.FinalUrl,
                     TotalBytes = result.Metadata?.TotalLength ?? result.BytesWritten,
                     DownloadedBytes = result.BytesWritten,
-                    SupportsRange = result.Metadata?.SupportsRange ?? current.SupportsRange,
-                    ETag = result.Metadata?.ETag ?? current.ETag,
-                    LastModified = result.Metadata?.LastModified ?? current.LastModified,
-                    ContentType = result.Metadata?.ContentType ?? current.ContentType,
+                    SupportsRange = result.Metadata?.SupportsRange ?? c.SupportsRange,
+                    ETag = result.Metadata?.ETag ?? c.ETag,
+                    LastModified = result.Metadata?.LastModified ?? c.LastModified,
+                    ContentType = result.Metadata?.ContentType ?? c.ContentType,
                     Status = DownloadStatus.Completed,
+                    PauseReason = PauseReason.None,
                     ErrorCode = null,
                     ErrorMessage = null,
                     UpdatedUtc = DateTimeOffset.UtcNow,
                     CompletedUtc = DateTimeOffset.UtcNow
-                };
+                });
             }
             else if (result.ErrorCode == DownloadErrorCodes.Canceled || active.UserPaused || _isShuttingDown)
             {
-                current = current with
+                PauseReason pauseReason = _isShuttingDown && !active.UserPaused ? PauseReason.Interrupted : active.PauseReason;
+                UpdateCurrent(c => c with
                 {
-                    FinalUrl = result.Metadata?.FinalUrl ?? current.FinalUrl,
-                    TotalBytes = result.Metadata?.TotalLength ?? current.TotalBytes,
+                    FinalUrl = result.Metadata?.FinalUrl ?? c.FinalUrl,
+                    TotalBytes = result.Metadata?.TotalLength ?? c.TotalBytes,
                     DownloadedBytes = result.BytesWritten,
-                    SupportsRange = result.Metadata?.SupportsRange ?? current.SupportsRange,
-                    ETag = result.Metadata?.ETag ?? current.ETag,
-                    LastModified = result.Metadata?.LastModified ?? current.LastModified,
-                    ContentType = result.Metadata?.ContentType ?? current.ContentType,
+                    SupportsRange = result.Metadata?.SupportsRange ?? c.SupportsRange,
+                    ETag = result.Metadata?.ETag ?? c.ETag,
+                    LastModified = result.Metadata?.LastModified ?? c.LastModified,
+                    ContentType = result.Metadata?.ContentType ?? c.ContentType,
                     Status = active.UserCanceled ? DownloadStatus.Canceled : DownloadStatus.Paused,
+                    PauseReason = active.UserCanceled ? PauseReason.None : pauseReason,
                     ErrorCode = null,
                     ErrorMessage = null,
                     UpdatedUtc = DateTimeOffset.UtcNow
-                };
+                });
             }
             else
             {
-                current = current with
+                UpdateCurrent(c => c with
                 {
-                    FinalUrl = result.Metadata?.FinalUrl ?? current.FinalUrl,
-                    TotalBytes = result.Metadata?.TotalLength ?? current.TotalBytes,
+                    FinalUrl = result.Metadata?.FinalUrl ?? c.FinalUrl,
+                    TotalBytes = result.Metadata?.TotalLength ?? c.TotalBytes,
                     DownloadedBytes = result.BytesWritten,
-                    SupportsRange = result.Metadata?.SupportsRange ?? current.SupportsRange,
-                    ETag = result.Metadata?.ETag ?? current.ETag,
-                    LastModified = result.Metadata?.LastModified ?? current.LastModified,
-                    ContentType = result.Metadata?.ContentType ?? current.ContentType,
+                    SupportsRange = result.Metadata?.SupportsRange ?? c.SupportsRange,
+                    ETag = result.Metadata?.ETag ?? c.ETag,
+                    LastModified = result.Metadata?.LastModified ?? c.LastModified,
+                    ContentType = result.Metadata?.ContentType ?? c.ContentType,
                     Status = DownloadStatus.Failed,
+                    PauseReason = PauseReason.None,
                     ErrorCode = result.ErrorCode,
                     ErrorMessage = result.ErrorMessage,
                     UpdatedUtc = DateTimeOffset.UtcNow
-                };
+                });
             }
 
             if (!active.UserCanceled)
             {
-                await _store.UpdateDownloadAsync(current, CancellationToken.None).ConfigureAwait(false);
-                JobUpdated?.Invoke(this, current);
+                DownloadJob finalSnapshot;
+                lock (stateGate)
+                {
+                    finalSnapshot = current;
+                }
+
+                await _store.UpdateDownloadAsync(finalSnapshot, CancellationToken.None).ConfigureAwait(false);
+                JobUpdated?.Invoke(this, finalSnapshot);
             }
         }
         catch (Exception ex)
@@ -520,7 +770,8 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 var failed = job with
                 {
                     Status = DownloadStatus.Failed,
-                    ErrorCode = DownloadErrorCodes.HttpError,
+                    PauseReason = PauseReason.None,
+                    ErrorCode = DownloadEngine.ClassifyExceptionErrorCode(ex),
                     ErrorMessage = ex.Message,
                     UpdatedUtc = DateTimeOffset.UtcNow
                 };
@@ -546,6 +797,23 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
                 _ = Task.Run(() => DispatchQueuesAsync(CancellationToken.None));
             }
         }
+    }
+
+    private static bool ShouldApplySuggestedFileName(string currentFileName, string suggestedFileName)
+    {
+        if (string.IsNullOrWhiteSpace(suggestedFileName))
+        {
+            return false;
+        }
+
+        bool currentHasExtension = !string.IsNullOrEmpty(Path.GetExtension(currentFileName));
+        bool suggestedHasExtension = !string.IsNullOrEmpty(Path.GetExtension(suggestedFileName));
+        if (string.Equals(currentFileName, "download.bin", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.Equals(suggestedFileName, currentFileName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return !currentHasExtension && suggestedHasExtension;
     }
 
     private void RaiseAggregateSpeed()
@@ -690,12 +958,14 @@ public sealed class DownloadManager : IDownloadQueueController, IAsyncDisposable
         _dispatchGate.Dispose();
     }
 
-    private sealed class ActiveExecution(Guid queueId)
+    private sealed class ActiveExecution(Guid queueId, long initialRateLimitBps)
     {
-        public Guid QueueId { get; } = queueId;
+        public Guid QueueId { get; set; } = queueId;
+        public ByteRateLimiter PerDownloadLimiter { get; } = new(initialRateLimitBps);
         public CancellationTokenSource Cts { get; } = new();
         public Task Task { get; set; } = Task.CompletedTask;
         public bool UserPaused { get; set; }
+        public PauseReason PauseReason { get; set; } = PauseReason.User;
         public bool UserCanceled { get; set; }
     }
 }

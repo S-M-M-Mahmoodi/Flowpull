@@ -3,12 +3,12 @@
 > **Author & Software Architect:** S.M.M.MAHMOODI  
 > **Copyright:** &copy; 2026 S.M.M.MAHMOODI  
 > **License:** MIT License  
-> **Version:** `1.0.0`
+> **Version:** `1.0.1`
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull/releases/tag/v1.0.0)
+[![Version](https://img.shields.io/badge/version-1.0.1-blue.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull/releases/tag/v1.0.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
 [![.NET](https://img.shields.io/badge/.NET-10%20LTS%20(WPF)-512BD4.svg)](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
-[![Tests](https://img.shields.io/badge/tests-68%20C%23%20%7C%209%20extension%20passed-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
+[![Tests](https://img.shields.io/badge/tests-82%20C%23%20%7C%209%20extension%20passed-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/Flowpull)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A lightweight, local-first, zero-telemetry native Windows download manager and accelerator built **clean-room** on **C# / WPF / .NET 10 (LTS)** with a **TypeScript Chromium Manifest V3** extension.
@@ -25,10 +25,10 @@ Pre-built binaries and installers are built for **Windows 10 / 11 (x64)** (see t
 
 | Package | Approx. Size | .NET 10 Required? | Notes |
 | :--- | :---: | :---: | :--- |
-| **`Flowpull-v1.0.0-win-x64-standalone-setup.exe`** *(Recommended)* | ~52.4 MB | **No** (bundles .NET 10 runtime) | Per-user Inno Setup installer (`%LocalAppData%\Programs\Flowpull`), zero UAC prompt, offline-ready |
-| **`Flowpull-v1.0.0-win-x64-setup.exe`** | ~3.4 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight per-user installer; preserves database across upgrades |
-| **`Flowpull-v1.0.0-win-x64-standalone-portable.zip`** | ~100.2 MB | **No** (bundles .NET 10 runtime) | Portable self-contained single-file `Flowpull.exe` and `Flowpull.NativeHost.exe` |
-| **`Flowpull-v1.0.0-win-x64-portable.zip`** | ~2.1 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight portable archive |
+| **`Flowpull-v1.0.1-win-x64-standalone-setup.exe`** *(Recommended)* | ~52.4 MB | **No** (bundles .NET 10 runtime) | Per-user Inno Setup installer (`%LocalAppData%\Programs\Flowpull`), zero UAC prompt, offline-ready |
+| **`Flowpull-v1.0.1-win-x64-setup.exe`** | ~3.4 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight per-user installer; preserves database across upgrades |
+| **`Flowpull-v1.0.1-win-x64-standalone-portable.zip`** | ~100.2 MB | **No** (bundles .NET 10 runtime) | Portable self-contained single-file `Flowpull.exe` and `Flowpull.NativeHost.exe` |
+| **`Flowpull-v1.0.1-win-x64-portable.zip`** | ~2.1 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight portable archive |
 
 > **Per-User & Data Safety Note:** Flowpull installs into `%LocalAppData%\Programs\Flowpull` without Administrator privileges and stores its SQLite database separately at `%LocalAppData%\Flowpull\flowpull.db`. Reinstalling or upgrading in place preserves all downloads, checkpoints, queues, proxy rules, and settings.
 >
@@ -90,7 +90,7 @@ Alternative built-in dark theme (also supports `dark`, `arctic`, `sapphire`, `ab
 - **Single-GET Probe & Dynamic Work Stealing**: Probes with a single `GET` carrying `Range: bytes=0-` (no redundant `HEAD`). Worker #0 streams directly from the probe response; idle workers steal the largest remaining range at a 4 KiB-aligned midpoint above `MinSplitSizeBytes` using reservation-guarded atomic boundaries and positioned `RandomAccess.WriteAsync` writes into a single `.flowpart` file.
 - **Anti-Corruption Validation**: Rejects mismatched `ETag`/`Last-Modified` validators, invalid/overlapping `Content-Range`, unexpected `Content-Type` switches to `text/html`/`text/plain`, and disguised short error bodies (e.g. `"too many connections"` returned as `200`/`206` at offset `0`) **before** writing bytes to disk.
 - **Adaptive Connection Scaling**: Starts conservatively (default `4` connections) and scales upward toward the configured max only while aggregate throughput improves. Automatically scales down with jittered exponential backoff on HTTP `429`/`503` and reconnects stalled `0 B/s` workers via a per-read stall watchdog.
-- **Crash-Safe SQLite WAL Persistence**: Persists jobs, exact segment checkpoints, queues, schedules, categories, proxy rules, and settings using `Microsoft.Data.Sqlite` with `WAL` mode and `synchronous=NORMAL`. Recovers interrupted jobs cleanly after crashes or sleep/resume.
+- **Crash-Safe SQLite WAL Persistence & DPAPI**: Persists jobs, exact segment checkpoints, queues, schedules, categories, proxy rules, and settings using `Microsoft.Data.Sqlite` with per-connection `synchronous=NORMAL` / `foreign_keys=ON` / `busy_timeout=5000`, `PRAGMA user_version` schema migrations, and Windows DPAPI (`CurrentUser`) encryption for stored proxy passwords and browser headers/cookies. Recovers interrupted jobs cleanly after crashes or sleep/resume (`AutoResumeInterruptedOnStartup`, respecting queue schedules).
 - **Monotonic Token-Bucket Rate Limiting**: Enforces live **global** and **per-download** bandwidth caps across all active workers without stalling unrelated tasks.
 - **Accurate Browser Cookie Handling (MV3)**: Enforces RFC 6265bis schemeful same-site checks, `__Host-` / `__Secure-` invariants, and `SameSite=Strict` scoping so authenticated same-origin downloads (e.g. Nextcloud WebDAV) keep strict cookies without leaking them on cross-site requests.
 - **Hardened Auto-Updater**: Allows only HTTPS downloads from official `github.com/S-M-M-Mahmoodi/Flowpull` and GitHub release CDNs (re-validated after redirects), blocks loopback/private/raw IP hosts, verifies SHA-256 digests when present, rejects Zip Slip traversal and unexpected file extensions, and rolls back automatically on error.
@@ -113,7 +113,7 @@ Alternative built-in dark theme (also supports `dark`, `arctic`, `sapphire`, `ab
 # Build (warnings treated as errors)
 dotnet build Flowpull.sln -c Release
 
-# Run full unit, integration, NativeHost E2E, updater, and stress tests (68/68)
+# Run full unit, integration, NativeHost E2E, updater, and stress tests (82/82)
 dotnet test Flowpull.sln -c Release --no-build
 ```
 
@@ -128,10 +128,10 @@ npm test   # 9/9 cookie & filter tests
 ### Packaging (`win-x64`)
 ```powershell
 # Build extension, publish both builds, create ZIPs & SHA256SUMS.txt
-powershell -ExecutionPolicy Bypass -File .\scripts\publish-win-x64.ps1 -Version "1.0.0" -CreateZip
+powershell -ExecutionPolicy Bypass -File .\scripts\publish-win-x64.ps1 -Version "1.0.1" -CreateZip
 
 # Also build both Inno Setup 6 installers (Standalone + Framework-Dependent)
-powershell -ExecutionPolicy Bypass -File .\scripts\publish-win-x64.ps1 -Version "1.0.0" -CreateZip -CreateInstaller
+powershell -ExecutionPolicy Bypass -File .\scripts\publish-win-x64.ps1 -Version "1.0.1" -CreateZip -CreateInstaller
 ```
 
 ---

@@ -21,12 +21,15 @@ function checkConnection(): void {
   });
 }
 
+let loadedInterceptExtensions: string[] = [];
+
 function loadSettings(): void {
   chrome.storage.local.get(["settings"], (result) => {
     const s = (result?.settings as Partial<ExtensionSettings> | undefined) ?? DEFAULT_SETTINGS;
     enabledCheck.checked = s.enabled ?? true;
     minSizeInput.value = String(s.minFileSizeKb ?? 0);
     excludedInput.value = (s.excludedDomains ?? []).join("\n");
+    loadedInterceptExtensions = Array.isArray(s.interceptExtensions) ? [...s.interceptExtensions] : [];
   });
 }
 
@@ -38,7 +41,7 @@ saveBtn.addEventListener("click", () => {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0),
-    interceptExtensions: []
+    interceptExtensions: loadedInterceptExtensions
   };
 
   chrome.storage.local.set({ settings }, () => {

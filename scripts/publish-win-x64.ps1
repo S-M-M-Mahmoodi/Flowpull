@@ -2,7 +2,7 @@
 .SYNOPSIS
     Publishes Flowpull framework-dependent and self-contained win-x64 release packages.
 .PARAMETER Version
-    Version label embedded in output folder/zip/installer names (default: 1.0.0).
+    Version label embedded in output folder/zip/installer names (default: 1.0.1).
 .PARAMETER SkipExtension
     Skips building the TypeScript Chromium MV3 extension.
 .PARAMETER CreateZip
@@ -12,7 +12,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [switch]$SkipExtension,
     [switch]$CreateZip,
     [switch]$CreateInstaller

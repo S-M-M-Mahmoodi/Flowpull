@@ -77,4 +77,43 @@ public sealed class ResponseValidatorTests
 
         Assert.True(result.IsValid);
     }
+
+    [Theory]
+    [InlineData("https://example.com/", "text/html")]
+    [InlineData("https://example.com/about", "text/html; charset=utf-8")]
+    [InlineData("https://example.com/page", "application/xhtml+xml")]
+    public void ValidateInitialPayloadBytes_AllowsHtmlPageWithoutHtmlExtension(string url, string contentType)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("<!DOCTYPE html><html><head><title>Welcome</title></head><body><h1>Home</h1></body></html>");
+        var result = ResponseValidator.ValidateInitialPayloadBytes(
+            payload,
+            reachedEof: true,
+            requestedStart: 0,
+            responseContentType: contentType,
+            baseline: null,
+            url: new Uri(url),
+            expectedTotalLength: payload.Length);
+
+        Assert.True(result.IsValid);
+    }
+
+    [Theory]
+    [InlineData("http://example.com/notes.txt", "text/plain", "Investigating access denied and rate limit logs from yesterday.")]
+    [InlineData("http://example.com/app.log", "application/octet-stream", "WARN: too many requests encountered while polling upstream.")]
+    [InlineData("http://example.com/doc.json", "application/json", "{\"template\":\"<body>Hello</body>\",\"status\":\"rate limit ok\"}")]
+    [InlineData("http://example.com/raw.txt", "application/octet-stream", "Sample text mentioning access denied cleanly.")]
+    public void ValidateInitialPayloadBytes_AllowsSmallTextLogJsonFilesContainingErrorPhrases(string url, string contentType, string body)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(body);
+        var result = ResponseValidator.ValidateInitialPayloadBytes(
+            payload,
+            reachedEof: true,
+            requestedStart: 0,
+            responseContentType: contentType,
+            baseline: null,
+            url: new Uri(url),
+            expectedTotalLength: payload.Length);
+
+        Assert.True(result.IsValid);
+    }
 }

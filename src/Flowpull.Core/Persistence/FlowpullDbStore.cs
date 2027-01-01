@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Flowpull.Core.Models;
+using Flowpull.Core.Security;
 using Flowpull.Engine.Models;
 using Microsoft.Data.Sqlite;
 
@@ -11,6 +12,8 @@ namespace Flowpull.Core.Persistence;
 /// </summary>
 public sealed class FlowpullDbStore : IAsyncDisposable
 {
+    public const int CurrentSchemaVersion = 1;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -20,15 +23,20 @@ public sealed class FlowpullDbStore : IAsyncDisposable
     private readonly string _databasePath;
     private readonly string _defaultDownloadDirectory;
     private readonly string _connectionString;
+    private readonly ISecretProtector _secretProtector;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
 
-    public FlowpullDbStore(string databasePath, string? defaultDownloadDirectory = null)
+    public FlowpullDbStore(
+        string databasePath,
+        string? defaultDownloadDirectory = null,
+        ISecretProtector? secretProtector = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         _databasePath = Path.GetFullPath(databasePath);
         _defaultDownloadDirectory = string.IsNullOrWhiteSpace(defaultDownloadDirectory)
             ? AppSettings.GetSystemDownloadsPath()
             : Path.GetFullPath(defaultDownloadDirectory);
+        _secretProtector = secretProtector ?? SecretProtectorFactory.CreateDefault();
 
         _connectionString = new SqliteConnectionStringBuilder
         {
@@ -54,9 +62,6 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         {
             await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             await ExecuteNonQueryAsync(conn, "PRAGMA journal_mode = WAL;", cancellationToken).ConfigureAwait(false);
-            await ExecuteNonQueryAsync(conn, "PRAGMA synchronous = NORMAL;", cancellationToken).ConfigureAwait(false);
-            await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON;", cancellationToken).ConfigureAwait(false);
-            await ExecuteNonQueryAsync(conn, "PRAGMA busy_timeout = 5000;", cancellationToken).ConfigureAwait(false);
 
             const string schemaSql = """
                 CREATE TABLE IF NOT EXISTS queues (
@@ -68,7 +73,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     schedule_start_time TEXT NULL,
                     schedule_stop_time TEXT NULL,
                     schedule_days_mask INTEGER NOT NULL,
-                    stop_action INTEGER NOT NULL
+                    stop_action INTEGER NOT NULL,
+                    is_manually_stopped INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS categories (
@@ -123,7 +129,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     created_utc TEXT NOT NULL,
                     updated_utc TEXT NOT NULL,
                     completed_utc TEXT NULL,
-                    sort_order INTEGER NOT NULL
+                    sort_order INTEGER NOT NULL,
+                    pause_reason INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_downloads_queue_status
@@ -147,6 +154,7 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                 """;
 
             await ExecuteNonQueryAsync(conn, schemaSql, cancellationToken).ConfigureAwait(false);
+            await RunMigrationsAsync(conn, cancellationToken).ConfigureAwait(false);
             await SeedDefaultsIfEmptyAsync(conn, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -162,6 +170,15 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.CommandText = "PRAGMA journal_mode;";
         object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return result?.ToString()?.ToLowerInvariant() ?? string.Empty;
+    }
+
+    public async Task<int> GetSchemaVersionAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA user_version;";
+        object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt32(result ?? 0);
     }
 
     // ==================== Downloads ====================
@@ -181,14 +198,14 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     etag, last_modified, content_type, headers_json,
                     proxy_mode, proxy_host, proxy_port, proxy_username, proxy_password, is_proxy_overridden,
                     max_connections, rate_limit_bps, error_code, error_message,
-                    created_utc, updated_utc, completed_utc, sort_order
+                    created_utc, updated_utc, completed_utc, sort_order, pause_reason
                 ) VALUES (
                     $id, $url, $final_url, $destination_path, $temp_file_path, $file_name,
                     $category_id, $queue_id, $status, $total_bytes, $downloaded_bytes, $supports_range,
                     $etag, $last_modified, $content_type, $headers_json,
                     $proxy_mode, $proxy_host, $proxy_port, $proxy_username, $proxy_password, $is_proxy_overridden,
                     $max_connections, $rate_limit_bps, $error_code, $error_message,
-                    $created_utc, $updated_utc, $completed_utc, $sort_order
+                    $created_utc, $updated_utc, $completed_utc, $sort_order, $pause_reason
                 );
                 """;
             BindDownloadParameters(cmd, job);
@@ -238,7 +255,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     created_utc = $created_utc,
                     updated_utc = $updated_utc,
                     completed_utc = $completed_utc,
-                    sort_order = $sort_order
+                    sort_order = $sort_order,
+                    pause_reason = $pause_reason
                 WHERE id = $id;
                 """;
             BindDownloadParameters(cmd, job);
@@ -323,7 +341,6 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         try
         {
             await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON;", cancellationToken).ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = "DELETE FROM downloads WHERE id = $id;";
             cmd.Parameters.AddWithValue("$id", id.ToString("D"));
@@ -447,15 +464,17 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             if (recovered.Count > 0)
             {
                 int targetStatus = (int)(requeueInterrupted ? DownloadStatus.Queued : DownloadStatus.Paused);
+                int pauseReason = (int)(requeueInterrupted ? PauseReason.None : PauseReason.Interrupted);
                 await using (var updateJobs = conn.CreateCommand())
                 {
                     updateJobs.Transaction = tx;
                     updateJobs.CommandText = """
                         UPDATE downloads
-                        SET status = $target, updated_utc = $updated
+                        SET status = $target, pause_reason = $pause_reason, updated_utc = $updated
                         WHERE status IN ($probing, $downloading);
                         """;
                     updateJobs.Parameters.AddWithValue("$target", targetStatus);
+                    updateJobs.Parameters.AddWithValue("$pause_reason", pauseReason);
                     updateJobs.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToString("O"));
                     updateJobs.Parameters.AddWithValue("$probing", (int)DownloadStatus.Probing);
                     updateJobs.Parameters.AddWithValue("$downloading", (int)DownloadStatus.Downloading);
@@ -523,10 +542,12 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             cmd.CommandText = """
                 INSERT INTO queues (
                     id, name, max_concurrent, is_default, schedule_enabled,
-                    schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action
+                    schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action,
+                    is_manually_stopped
                 ) VALUES (
                     $id, $name, $max_concurrent, $is_default, $schedule_enabled,
-                    $start_time, $stop_time, $days_mask, $stop_action
+                    $start_time, $stop_time, $days_mask, $stop_action,
+                    $is_manually_stopped
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -536,7 +557,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
                     schedule_start_time = excluded.schedule_start_time,
                     schedule_stop_time = excluded.schedule_stop_time,
                     schedule_days_mask = excluded.schedule_days_mask,
-                    stop_action = excluded.stop_action;
+                    stop_action = excluded.stop_action,
+                    is_manually_stopped = excluded.is_manually_stopped;
                 """;
             cmd.Parameters.AddWithValue("$id", queue.Id.ToString("D"));
             cmd.Parameters.AddWithValue("$name", queue.Name);
@@ -547,6 +569,7 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             cmd.Parameters.AddWithValue("$stop_time", queue.ScheduleStopTime.HasValue ? queue.ScheduleStopTime.Value.ToString("HH:mm:ss") : DBNull.Value);
             cmd.Parameters.AddWithValue("$days_mask", queue.ScheduleDaysMask);
             cmd.Parameters.AddWithValue("$stop_action", (int)queue.StopAction);
+            cmd.Parameters.AddWithValue("$is_manually_stopped", queue.IsManuallyStopped ? 1 : 0);
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -561,10 +584,36 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         try
         {
             await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM queues WHERE id = $id AND is_default = 0;";
-            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            string? defaultQueueId = null;
+            await using (var findDefault = conn.CreateCommand())
+            {
+                findDefault.Transaction = tx;
+                findDefault.CommandText = "SELECT id FROM queues WHERE is_default = 1 LIMIT 1;";
+                defaultQueueId = (await findDefault.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))?.ToString();
+            }
+
+            if (!string.IsNullOrWhiteSpace(defaultQueueId) &&
+                !string.Equals(defaultQueueId, id.ToString("D"), StringComparison.OrdinalIgnoreCase))
+            {
+                await using var reassignCmd = conn.CreateCommand();
+                reassignCmd.Transaction = tx;
+                reassignCmd.CommandText = "UPDATE downloads SET queue_id = $default_id WHERE queue_id = $id;";
+                reassignCmd.Parameters.AddWithValue("$default_id", defaultQueueId);
+                reassignCmd.Parameters.AddWithValue("$id", id.ToString("D"));
+                await reassignCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM queues WHERE id = $id AND is_default = 0;";
+                cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -583,14 +632,14 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            string extJson = reader.GetString(3);
+            string extJson = GetString(reader, "extensions_json");
             var exts = JsonSerializer.Deserialize<List<string>>(extJson, JsonOptions) ?? [];
             list.Add(new DownloadCategory(
-                Guid.Parse(reader.GetString(0)),
-                reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
+                Guid.Parse(GetString(reader, "id")),
+                GetString(reader, "name"),
+                GetNullableString(reader, "save_directory"),
                 exts,
-                reader.GetInt32(4) != 0));
+                GetInt32(reader, "is_default") != 0));
         }
 
         return list;
@@ -632,10 +681,36 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         try
         {
             await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM categories WHERE id = $id AND is_default = 0;";
-            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            string? defaultCategoryId = null;
+            await using (var findDefault = conn.CreateCommand())
+            {
+                findDefault.Transaction = tx;
+                findDefault.CommandText = "SELECT id FROM categories WHERE is_default = 1 LIMIT 1;";
+                defaultCategoryId = (await findDefault.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))?.ToString();
+            }
+
+            if (!string.IsNullOrWhiteSpace(defaultCategoryId) &&
+                !string.Equals(defaultCategoryId, id.ToString("D"), StringComparison.OrdinalIgnoreCase))
+            {
+                await using var reassignCmd = conn.CreateCommand();
+                reassignCmd.Transaction = tx;
+                reassignCmd.CommandText = "UPDATE downloads SET category_id = $default_id WHERE category_id = $id;";
+                reassignCmd.Parameters.AddWithValue("$default_id", defaultCategoryId);
+                reassignCmd.Parameters.AddWithValue("$id", id.ToString("D"));
+                await reassignCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM categories WHERE id = $id AND is_default = 0;";
+                cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -654,20 +729,22 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            string? storedPass = GetNullableString(reader, "proxy_password");
+            string? plainPass = storedPass is null ? null : _secretProtector.Unprotect(storedPass);
             var proxy = new ProxyConfig(
-                (ProxyMode)reader.GetInt32(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6),
-                reader.GetInt32(7),
-                reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.IsDBNull(9) ? null : reader.GetString(9));
+                (ProxyMode)GetInt32(reader, "proxy_mode"),
+                GetNullableString(reader, "proxy_host"),
+                GetInt32(reader, "proxy_port"),
+                GetNullableString(reader, "proxy_username"),
+                string.IsNullOrEmpty(plainPass) ? null : plainPass);
             list.Add(new ProxyRule(
-                Guid.Parse(reader.GetString(0)),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetInt32(3),
-                reader.GetInt32(4) != 0,
+                Guid.Parse(GetString(reader, "id")),
+                GetString(reader, "name"),
+                GetString(reader, "pattern"),
+                GetInt32(reader, "priority"),
+                GetInt32(reader, "is_enabled") != 0,
                 proxy,
-                DateTimeOffset.Parse(reader.GetString(10))));
+                DateTimeOffset.Parse(GetString(reader, "created_utc"))));
         }
 
         return list;
@@ -709,7 +786,7 @@ public sealed class FlowpullDbStore : IAsyncDisposable
             cmd.Parameters.AddWithValue("$proxy_host", (object?)rule.Proxy.Host ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$proxy_port", rule.Proxy.Port);
             cmd.Parameters.AddWithValue("$proxy_username", (object?)rule.Proxy.Username ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$proxy_password", (object?)rule.Proxy.Password ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$proxy_password", ProtectOptional(rule.Proxy.Password));
             cmd.Parameters.AddWithValue("$created_utc", rule.CreatedUtc.ToString("O"));
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -783,7 +860,232 @@ public sealed class FlowpullDbStore : IAsyncDisposable
     {
         var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteNonQueryAsync(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;", cancellationToken)
+            .ConfigureAwait(false);
         return conn;
+    }
+
+    private async Task RunMigrationsAsync(SqliteConnection conn, CancellationToken cancellationToken)
+    {
+        int userVersion;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA user_version;";
+            userVersion = Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) ?? 0);
+        }
+
+        if (userVersion >= CurrentSchemaVersion)
+        {
+            return;
+        }
+
+        await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        if (userVersion < 1)
+        {
+            if (!await ColumnExistsAsync(conn, tx, "downloads", "pause_reason", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE downloads ADD COLUMN pause_reason INTEGER NOT NULL DEFAULT 0;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!await ColumnExistsAsync(conn, tx, "queues", "is_manually_stopped", cancellationToken).ConfigureAwait(false))
+            {
+                await ExecuteNonQueryAsync(conn, tx, "ALTER TABLE queues ADD COLUMN is_manually_stopped INTEGER NOT NULL DEFAULT 0;", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            // One-time secret protection pass for existing legacy v1.0.0 plaintext rows.
+            await ProtectExistingDownloadSecretsAsync(conn, tx, cancellationToken).ConfigureAwait(false);
+            await ProtectExistingProxyRuleSecretsAsync(conn, tx, cancellationToken).ConfigureAwait(false);
+
+            await ExecuteNonQueryAsync(conn, tx, $"PRAGMA user_version = {CurrentSchemaVersion};", cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ProtectExistingDownloadSecretsAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken cancellationToken)
+    {
+        var updates = new List<(string Id, string HeadersJson, string? ProxyPass)>();
+        await using (var selectCmd = conn.CreateCommand())
+        {
+            selectCmd.Transaction = tx;
+            selectCmd.CommandText = "SELECT id, headers_json, proxy_password FROM downloads;";
+            await using var r = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                string id = r.GetString(0);
+                string headersRaw = r.IsDBNull(1) ? "{}" : r.GetString(1);
+                string? passRaw = r.IsDBNull(2) ? null : r.GetString(2);
+
+                string newHeaders = (!string.IsNullOrWhiteSpace(headersRaw) &&
+                                     headersRaw != "{}" &&
+                                     !headersRaw.StartsWith(DpapiSecretProtector.Prefix, StringComparison.Ordinal))
+                    ? _secretProtector.Protect(headersRaw)
+                    : headersRaw;
+                string? newPass = (string.IsNullOrEmpty(passRaw) ||
+                                   passRaw.StartsWith(DpapiSecretProtector.Prefix, StringComparison.Ordinal))
+                    ? passRaw
+                    : _secretProtector.Protect(passRaw);
+
+                if (!string.Equals(newHeaders, headersRaw, StringComparison.Ordinal) ||
+                    !string.Equals(newPass, passRaw, StringComparison.Ordinal))
+                {
+                    updates.Add((id, newHeaders, newPass));
+                }
+            }
+        }
+
+        foreach (var (id, headersJson, proxyPass) in updates)
+        {
+            await using var updateCmd = conn.CreateCommand();
+            updateCmd.Transaction = tx;
+            updateCmd.CommandText = "UPDATE downloads SET headers_json = $headers, proxy_password = $pass WHERE id = $id;";
+            updateCmd.Parameters.AddWithValue("$id", id);
+            updateCmd.Parameters.AddWithValue("$headers", headersJson);
+            updateCmd.Parameters.AddWithValue("$pass", (object?)proxyPass ?? DBNull.Value);
+            await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ProtectExistingProxyRuleSecretsAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken cancellationToken)
+    {
+        var updates = new List<(string Id, string ProxyPass)>();
+        await using (var selectCmd = conn.CreateCommand())
+        {
+            selectCmd.Transaction = tx;
+            selectCmd.CommandText = "SELECT id, proxy_password FROM proxy_rules WHERE proxy_password IS NOT NULL AND proxy_password != '';";
+            await using var r = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                string id = r.GetString(0);
+                string passRaw = r.GetString(1);
+                if (passRaw.StartsWith(DpapiSecretProtector.Prefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string newPass = _secretProtector.Protect(passRaw);
+                if (!string.Equals(newPass, passRaw, StringComparison.Ordinal))
+                {
+                    updates.Add((id, newPass));
+                }
+            }
+        }
+
+        foreach (var (id, proxyPass) in updates)
+        {
+            await using var updateCmd = conn.CreateCommand();
+            updateCmd.Transaction = tx;
+            updateCmd.CommandText = "UPDATE proxy_rules SET proxy_password = $pass WHERE id = $id;";
+            updateCmd.Parameters.AddWithValue("$id", id);
+            updateCmd.Parameters.AddWithValue("$pass", proxyPass);
+            await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> ColumnExistsAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string tableName,
+        string columnName,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        await using var r = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async Task ExecuteNonQueryAsync(SqliteConnection conn, SqliteTransaction tx, string sql, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private object ProtectOptional(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return DBNull.Value;
+        }
+
+        return _secretProtector.Protect(value);
+    }
+
+    private string ProtectHeaders(IReadOnlyDictionary<string, string> headers)
+    {
+        if (headers.Count == 0)
+        {
+            return "{}";
+        }
+
+        string json = JsonSerializer.Serialize(headers, JsonOptions);
+        return _secretProtector.Protect(json);
+    }
+
+    private Dictionary<string, string> UnprotectHeaders(string? stored)
+    {
+        if (string.IsNullOrWhiteSpace(stored) || stored == "{}")
+        {
+            return [];
+        }
+
+        string? plainJson = _secretProtector.Unprotect(stored);
+        if (string.IsNullOrWhiteSpace(plainJson))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(plainJson, JsonOptions) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static string GetString(SqliteDataReader r, string col) => r.GetString(r.GetOrdinal(col));
+    private static string? GetNullableString(SqliteDataReader r, string col)
+    {
+        int idx = r.GetOrdinal(col);
+        return r.IsDBNull(idx) ? null : r.GetString(idx);
+    }
+    private static int GetInt32(SqliteDataReader r, string col) => r.GetInt32(r.GetOrdinal(col));
+    private static long GetInt64(SqliteDataReader r, string col) => r.GetInt64(r.GetOrdinal(col));
+    private static long? GetNullableInt64(SqliteDataReader r, string col)
+    {
+        int idx = r.GetOrdinal(col);
+        return r.IsDBNull(idx) ? null : r.GetInt64(idx);
+    }
+    private static bool TryGetOrdinal(SqliteDataReader r, string col, out int ordinal)
+    {
+        for (int i = 0; i < r.FieldCount; i++)
+        {
+            if (string.Equals(r.GetName(i), col, StringComparison.OrdinalIgnoreCase))
+            {
+                ordinal = i;
+                return true;
+            }
+        }
+
+        ordinal = -1;
+        return false;
     }
 
     private static async Task ExecuteNonQueryAsync(SqliteConnection conn, string sql, CancellationToken cancellationToken)
@@ -848,8 +1150,8 @@ public sealed class FlowpullDbStore : IAsyncDisposable
     {
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO queues (id, name, max_concurrent, is_default, schedule_enabled, schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action)
-            VALUES ($id, $name, $max_concurrent, $is_default, 0, NULL, NULL, $days_mask, $stop_action);
+            INSERT INTO queues (id, name, max_concurrent, is_default, schedule_enabled, schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action, is_manually_stopped)
+            VALUES ($id, $name, $max_concurrent, $is_default, 0, NULL, NULL, $days_mask, $stop_action, $is_manually_stopped);
             """;
         cmd.Parameters.AddWithValue("$id", queue.Id.ToString("D"));
         cmd.Parameters.AddWithValue("$name", queue.Name);
@@ -857,10 +1159,11 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$is_default", queue.IsDefault ? 1 : 0);
         cmd.Parameters.AddWithValue("$days_mask", queue.ScheduleDaysMask);
         cmd.Parameters.AddWithValue("$stop_action", (int)queue.StopAction);
+        cmd.Parameters.AddWithValue("$is_manually_stopped", queue.IsManuallyStopped ? 1 : 0);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static void BindDownloadParameters(SqliteCommand cmd, DownloadJob job)
+    private void BindDownloadParameters(SqliteCommand cmd, DownloadJob job)
     {
         cmd.Parameters.AddWithValue("$id", job.Id.ToString("D"));
         cmd.Parameters.AddWithValue("$url", job.Url.AbsoluteUri);
@@ -877,12 +1180,12 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$etag", (object?)job.ETag ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$last_modified", job.LastModified.HasValue ? job.LastModified.Value.ToString("O") : DBNull.Value);
         cmd.Parameters.AddWithValue("$content_type", (object?)job.ContentType ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$headers_json", JsonSerializer.Serialize(job.Headers, JsonOptions));
+        cmd.Parameters.AddWithValue("$headers_json", ProtectHeaders(job.Headers));
         cmd.Parameters.AddWithValue("$proxy_mode", (int)job.Proxy.Mode);
         cmd.Parameters.AddWithValue("$proxy_host", (object?)job.Proxy.Host ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$proxy_port", job.Proxy.Port);
         cmd.Parameters.AddWithValue("$proxy_username", (object?)job.Proxy.Username ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$proxy_password", (object?)job.Proxy.Password ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$proxy_password", ProtectOptional(job.Proxy.Password));
         cmd.Parameters.AddWithValue("$is_proxy_overridden", job.IsProxyOverridden ? 1 : 0);
         cmd.Parameters.AddWithValue("$max_connections", job.MaxConnections);
         cmd.Parameters.AddWithValue("$rate_limit_bps", job.PerDownloadRateLimitBytesPerSecond);
@@ -892,59 +1195,77 @@ public sealed class FlowpullDbStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$updated_utc", job.UpdatedUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$completed_utc", job.CompletedUtc.HasValue ? job.CompletedUtc.Value.ToString("O") : DBNull.Value);
         cmd.Parameters.AddWithValue("$sort_order", job.SortOrder);
+        cmd.Parameters.AddWithValue("$pause_reason", (int)job.PauseReason);
     }
 
-    private static DownloadJob ReadDownloadJob(SqliteDataReader r)
+    private DownloadJob ReadDownloadJob(SqliteDataReader r)
     {
-        var headersJson = r.GetString(15);
-        var headers = JsonSerializer.Deserialize<Dictionary<string, string>>(headersJson, JsonOptions) ?? [];
+        var headers = UnprotectHeaders(GetNullableString(r, "headers_json"));
+        string? storedPass = GetNullableString(r, "proxy_password");
+        string? plainPass = storedPass is null ? null : _secretProtector.Unprotect(storedPass);
+
         var proxy = new ProxyConfig(
-            (ProxyMode)r.GetInt32(16),
-            r.IsDBNull(17) ? null : r.GetString(17),
-            r.GetInt32(18),
-            r.IsDBNull(19) ? null : r.GetString(19),
-            r.IsDBNull(20) ? null : r.GetString(20));
+            (ProxyMode)GetInt32(r, "proxy_mode"),
+            GetNullableString(r, "proxy_host"),
+            GetInt32(r, "proxy_port"),
+            GetNullableString(r, "proxy_username"),
+            string.IsNullOrEmpty(plainPass) ? null : plainPass);
+
+        string? finalUrlStr = GetNullableString(r, "final_url");
+        string? lastModStr = GetNullableString(r, "last_modified");
+        string? completedStr = GetNullableString(r, "completed_utc");
+        PauseReason pauseReason = TryGetOrdinal(r, "pause_reason", out int prIdx) && !r.IsDBNull(prIdx)
+            ? (PauseReason)r.GetInt32(prIdx)
+            : PauseReason.None;
 
         return new DownloadJob(
-            Id: Guid.Parse(r.GetString(0)),
-            Url: new Uri(r.GetString(1)),
-            FinalUrl: r.IsDBNull(2) ? null : new Uri(r.GetString(2)),
-            DestinationPath: r.GetString(3),
-            TempFilePath: r.GetString(4),
-            FileName: r.GetString(5),
-            CategoryId: Guid.Parse(r.GetString(6)),
-            QueueId: Guid.Parse(r.GetString(7)),
-            Status: (DownloadStatus)r.GetInt32(8),
-            TotalBytes: r.IsDBNull(9) ? null : r.GetInt64(9),
-            DownloadedBytes: r.GetInt64(10),
-            SupportsRange: r.GetInt32(11) != 0,
-            ETag: r.IsDBNull(12) ? null : r.GetString(12),
-            LastModified: r.IsDBNull(13) ? null : DateTimeOffset.Parse(r.GetString(13)),
-            ContentType: r.IsDBNull(14) ? null : r.GetString(14),
+            Id: Guid.Parse(GetString(r, "id")),
+            Url: new Uri(GetString(r, "url")),
+            FinalUrl: finalUrlStr is null ? null : new Uri(finalUrlStr),
+            DestinationPath: GetString(r, "destination_path"),
+            TempFilePath: GetString(r, "temp_file_path"),
+            FileName: GetString(r, "file_name"),
+            CategoryId: Guid.Parse(GetString(r, "category_id")),
+            QueueId: Guid.Parse(GetString(r, "queue_id")),
+            Status: (DownloadStatus)GetInt32(r, "status"),
+            TotalBytes: GetNullableInt64(r, "total_bytes"),
+            DownloadedBytes: GetInt64(r, "downloaded_bytes"),
+            SupportsRange: GetInt32(r, "supports_range") != 0,
+            ETag: GetNullableString(r, "etag"),
+            LastModified: lastModStr is null ? null : DateTimeOffset.Parse(lastModStr),
+            ContentType: GetNullableString(r, "content_type"),
             Headers: headers,
             Proxy: proxy,
-            IsProxyOverridden: r.GetInt32(21) != 0,
-            MaxConnections: r.GetInt32(22),
-            PerDownloadRateLimitBytesPerSecond: r.GetInt64(23),
-            ErrorCode: r.IsDBNull(24) ? null : r.GetString(24),
-            ErrorMessage: r.IsDBNull(25) ? null : r.GetString(25),
-            CreatedUtc: DateTimeOffset.Parse(r.GetString(26)),
-            UpdatedUtc: DateTimeOffset.Parse(r.GetString(27)),
-            CompletedUtc: r.IsDBNull(28) ? null : DateTimeOffset.Parse(r.GetString(28)),
-            SortOrder: r.GetInt32(29));
+            IsProxyOverridden: GetInt32(r, "is_proxy_overridden") != 0,
+            MaxConnections: GetInt32(r, "max_connections"),
+            PerDownloadRateLimitBytesPerSecond: GetInt64(r, "rate_limit_bps"),
+            ErrorCode: GetNullableString(r, "error_code"),
+            ErrorMessage: GetNullableString(r, "error_message"),
+            CreatedUtc: DateTimeOffset.Parse(GetString(r, "created_utc")),
+            UpdatedUtc: DateTimeOffset.Parse(GetString(r, "updated_utc")),
+            CompletedUtc: completedStr is null ? null : DateTimeOffset.Parse(completedStr),
+            SortOrder: GetInt32(r, "sort_order"),
+            PauseReason: pauseReason);
     }
 
-    private static DownloadQueue ReadQueue(SqliteDataReader r) =>
-        new(
-            Id: Guid.Parse(r.GetString(0)),
-            Name: r.GetString(1),
-            MaxConcurrentDownloads: r.GetInt32(2),
-            IsDefault: r.GetInt32(3) != 0,
-            ScheduleEnabled: r.GetInt32(4) != 0,
-            ScheduleStartTime: r.IsDBNull(5) ? null : TimeOnly.Parse(r.GetString(5)),
-            ScheduleStopTime: r.IsDBNull(6) ? null : TimeOnly.Parse(r.GetString(6)),
-            ScheduleDaysMask: r.GetInt32(7),
-            StopAction: (QueueStopAction)r.GetInt32(8));
+    private static DownloadQueue ReadQueue(SqliteDataReader r)
+    {
+        string? startStr = GetNullableString(r, "schedule_start_time");
+        string? stopStr = GetNullableString(r, "schedule_stop_time");
+        bool isManuallyStopped = TryGetOrdinal(r, "is_manually_stopped", out int msIdx) && !r.IsDBNull(msIdx) && r.GetInt32(msIdx) != 0;
+
+        return new DownloadQueue(
+            Id: Guid.Parse(GetString(r, "id")),
+            Name: GetString(r, "name"),
+            MaxConcurrentDownloads: GetInt32(r, "max_concurrent"),
+            IsDefault: GetInt32(r, "is_default") != 0,
+            ScheduleEnabled: GetInt32(r, "schedule_enabled") != 0,
+            ScheduleStartTime: startStr is null ? null : TimeOnly.Parse(startStr),
+            ScheduleStopTime: stopStr is null ? null : TimeOnly.Parse(stopStr),
+            ScheduleDaysMask: GetInt32(r, "schedule_days_mask"),
+            StopAction: (QueueStopAction)GetInt32(r, "stop_action"),
+            IsManuallyStopped: isManuallyStopped);
+    }
 
     public ValueTask DisposeAsync()
     {

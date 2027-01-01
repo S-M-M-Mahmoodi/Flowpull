@@ -29,6 +29,31 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLogger.Error("Dispatcher", args.Exception.Message, args.Exception);
+            MessageBox.Show(
+                $"An unexpected error occurred:\n{args.Exception.Message}",
+                "Flowpull Error",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            args.Handled = true;
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+            {
+                AppLogger.Error("AppDomain", ex.Message, ex);
+            }
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            AppLogger.Warn("TaskScheduler", args.Exception.Message, args.Exception);
+            args.SetObserved();
+        };
+
         bool startMinimized = false;
         bool smokeTest = false;
         bool demoLive = false;
@@ -109,18 +134,39 @@ public partial class App : Application
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Flowpull")
             : Path.GetFullPath(customDataDir);
         Directory.CreateDirectory(dataDir);
+        AppLogger.Initialize(dataDir);
         string dbPath = Path.Combine(dataDir, "flowpull.db");
 
-        _store = new FlowpullDbStore(dbPath);
-        _manager = new DownloadManager(_store);
-        await _manager.InitializeAsync(autoResumeInterrupted: false, startScheduler: !smokeTest).ConfigureAwait(true);
+        try
+        {
+            _store = new FlowpullDbStore(dbPath);
+            _manager = new DownloadManager(_store);
+            await _manager.InitializeAsync(autoResumeInterrupted: null, startScheduler: !smokeTest).ConfigureAwait(true);
 
-        _mainVm = new MainViewModel(_manager, Dispatcher);
-        _mainVm.RequestRestartForUpdateCallback = () => Dispatcher.BeginInvoke(ExitApplicationExplicitly);
-        await _mainVm.LoadAsync().ConfigureAwait(true);
+            _mainVm = new MainViewModel(_manager, Dispatcher);
+            _mainVm.RequestRestartForUpdateCallback = () => Dispatcher.BeginInvoke(ExitApplicationExplicitly);
+            await _mainVm.LoadAsync().ConfigureAwait(true);
 
-        _mainWindow = new MainWindow(_mainVm);
-        MainWindow = _mainWindow;
+            _mainWindow = new MainWindow(_mainVm);
+            _mainWindow.RequestCleanExitCallback = () => Dispatcher.BeginInvoke(ExitApplicationExplicitly);
+            MainWindow = _mainWindow;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Startup", "Failed to initialize Flowpull.", ex);
+            if (!smokeTest)
+            {
+                MessageBox.Show(
+                    $"Flowpull failed to start:\n{ex.Message}",
+                    "Flowpull Startup Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+
+            await CleanShutdownAsync().ConfigureAwait(true);
+            Shutdown(1);
+            return;
+        }
 
         if (!smokeTest)
         {
@@ -317,14 +363,35 @@ public partial class App : Application
 
     private async void ExitApplicationExplicitly()
     {
-        _mainWindow?.PrepareForExplicitExit();
-        await CleanShutdownAsync().ConfigureAwait(true);
-        Shutdown(0);
+        try
+        {
+            _mainWindow?.PrepareForExplicitExit();
+            await CleanShutdownAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Shutdown", "Error during clean shutdown.", ex);
+        }
+        finally
+        {
+            Shutdown(0);
+        }
     }
 
-    protected override async void OnExit(ExitEventArgs e)
+    protected override void OnExit(ExitEventArgs e)
     {
-        await CleanShutdownAsync().ConfigureAwait(true);
+        if (!_shutdownStarted)
+        {
+            try
+            {
+                CleanShutdownAsync().GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("OnExit", "Error during fallback shutdown.", ex);
+            }
+        }
+
         base.OnExit(e);
     }
 

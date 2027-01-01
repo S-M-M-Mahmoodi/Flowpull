@@ -303,12 +303,13 @@ public sealed class FullStackStressTests : IDisposable
 
     private static string ResolveNativeHostExe()
     {
-        string path = Path.Combine(AppContext.BaseDirectory, "Flowpull.NativeHost.exe");
+        string binaryName = OperatingSystem.IsWindows() ? "Flowpull.NativeHost.exe" : "Flowpull.NativeHost";
+        string path = Path.Combine(AppContext.BaseDirectory, binaryName);
         if (File.Exists(path))
         {
             return path;
         }
 
-        throw new FileNotFoundException("Flowpull.NativeHost.exe not found in test output directory.", path);
+        throw new FileNotFoundException($"{binaryName} not found in test output directory.", path);
     }
 }

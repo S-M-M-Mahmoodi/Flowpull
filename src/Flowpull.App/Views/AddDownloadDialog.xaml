@@ -20,7 +20,8 @@
             <StackPanel>
                 <TextBlock Text="Download URL" Style="{StaticResource FieldLabelStyle}" />
                 <TextBox x:Name="UrlTextBox" Style="{StaticResource DarkTextBoxStyle}" Margin="0,0,0,4" TextChanged="UrlTextBox_TextChanged" />
-                <TextBlock x:Name="MatchedRuleText" FontSize="11" Foreground="{DynamicResource InfoBrush}" Margin="0,0,0,12" />
+                <TextBlock x:Name="MatchedRuleText" FontSize="11" Foreground="{DynamicResource InfoBrush}" Margin="0,0,0,2" />
+                <TextBlock x:Name="ServerInfoText" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,10" TextTrimming="CharacterEllipsis" />
 
                 <Grid Margin="0,0,0,12">
                     <Grid.ColumnDefinitions>

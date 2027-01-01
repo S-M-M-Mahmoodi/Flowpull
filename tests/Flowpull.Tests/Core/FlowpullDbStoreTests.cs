@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Flowpull.Core.Models;
 using Flowpull.Core.Persistence;
+using Flowpull.Core.Security;
 using Flowpull.Engine.Models;
 using Microsoft.Data.Sqlite;
 
@@ -221,6 +222,196 @@ public sealed class FlowpullDbStoreTests : IDisposable
             await reopened.InitializeAsync();
             var reloaded = await reopened.GetSettingsAsync();
             Assert.False(reloaded.ShowAddDialogOnBrowserCapture);
+        }
+    }
+
+    [Fact]
+    public async Task MigrationFromV100_AddsColumnsProtectsPlaintextAndHandlesCorruptCipher()
+    {
+        var queueId = Guid.Parse("11111111-1111-1111-1111-111111111101");
+        var catId = Guid.Parse("22222222-2222-2222-2222-222222222201");
+        var legacyJobId = Guid.NewGuid();
+        var corruptJobId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow.ToString("O");
+
+        const string legacyHeadersJson = """{"Cookie":"sid=secret123"}""";
+
+        // Create a real legacy v1.0.0 schema (user_version = 0, no pause_reason, no is_manually_stopped, plaintext secrets).
+        await using (var conn = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                CREATE TABLE queues (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, max_concurrent INTEGER NOT NULL, is_default INTEGER NOT NULL,
+                    schedule_enabled INTEGER NOT NULL, schedule_start_time TEXT NULL, schedule_stop_time TEXT NULL,
+                    schedule_days_mask INTEGER NOT NULL, stop_action INTEGER NOT NULL
+                );
+                INSERT INTO queues VALUES ('{queueId:D}', 'Main Queue', 3, 1, 0, NULL, NULL, 127, 0);
+
+                CREATE TABLE categories (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, save_directory TEXT NULL, extensions_json TEXT NOT NULL, is_default INTEGER NOT NULL
+                );
+                INSERT INTO categories VALUES ('{catId:D}', 'General', NULL, '[]', 1);
+
+                CREATE TABLE proxy_rules (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, pattern TEXT NOT NULL, priority INTEGER NOT NULL,
+                    is_enabled INTEGER NOT NULL, proxy_mode INTEGER NOT NULL, proxy_host TEXT NULL,
+                    proxy_port INTEGER NOT NULL, proxy_username TEXT NULL, proxy_password TEXT NULL, created_utc TEXT NOT NULL
+                );
+                INSERT INTO proxy_rules VALUES ('{Guid.NewGuid():D}', 'Rule1', '*.example.com', 1, 1, 2, '127.0.0.1', 8080, 'ru', 'legacy-rule-pass', '{now}');
+
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NULL, destination_path TEXT NOT NULL,
+                    temp_file_path TEXT NOT NULL, file_name TEXT NOT NULL, category_id TEXT NOT NULL, queue_id TEXT NOT NULL,
+                    status INTEGER NOT NULL, total_bytes INTEGER NULL, downloaded_bytes INTEGER NOT NULL, supports_range INTEGER NOT NULL,
+                    etag TEXT NULL, last_modified TEXT NULL, content_type TEXT NULL, headers_json TEXT NOT NULL,
+                    proxy_mode INTEGER NOT NULL, proxy_host TEXT NULL, proxy_port INTEGER NOT NULL, proxy_username TEXT NULL,
+                    proxy_password TEXT NULL, is_proxy_overridden INTEGER NOT NULL, max_connections INTEGER NOT NULL,
+                    rate_limit_bps INTEGER NOT NULL, error_code TEXT NULL, error_message TEXT NULL,
+                    created_utc TEXT NOT NULL, updated_utc TEXT NOT NULL, completed_utc TEXT NULL, sort_order INTEGER NOT NULL
+                );
+                INSERT INTO downloads VALUES (
+                    '{legacyJobId:D}', 'https://example.com/a.zip', NULL, 'C:\\a.zip', 'C:\\a.zip.flowpart', 'a.zip',
+                    '{catId:D}', '{queueId:D}', 3, 1000, 200, 1, NULL, NULL, NULL, '{legacyHeadersJson}',
+                    3, '127.0.0.1', 1080, 'u1', 'legacy-proxy-pass', 1, 4, 0, NULL, NULL, '{now}', '{now}', NULL, 1
+                );
+                INSERT INTO downloads VALUES (
+                    '{corruptJobId:D}', 'https://example.com/b.zip', NULL, 'C:\\b.zip', 'C:\\b.zip.flowpart', 'b.zip',
+                    '{catId:D}', '{queueId:D}', 3, 1000, 0, 1, NULL, NULL, NULL, 'dpapi:v1:!!!not-valid-base64!!!',
+                    3, '127.0.0.1', 1080, 'u2', 'dpapi:v1:!!!bad-pass!!!', 1, 4, 0, NULL, NULL, '{now}', '{now}', NULL, 2
+                );
+
+                CREATE TABLE download_segments (
+                    download_id TEXT NOT NULL, segment_id INTEGER NOT NULL, start_offset INTEGER NOT NULL,
+                    position_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, state INTEGER NOT NULL,
+                    PRIMARY KEY (download_id, segment_id),
+                    FOREIGN KEY (download_id) REFERENCES downloads(id) ON DELETE CASCADE
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                PRAGMA user_version = 0;
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+        SqliteConnection.ClearAllPools();
+
+        var protector = new FakePrefixSecretProtector();
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir, protector);
+        await store.InitializeAsync();
+
+        Assert.Equal(FlowpullDbStore.CurrentSchemaVersion, await store.GetSchemaVersionAsync());
+
+        // Legacy plaintext rows were migrated and encrypted in SQLite while remaining readable through the store.
+        var legacy = await store.GetDownloadAsync(legacyJobId);
+        Assert.NotNull(legacy);
+        Assert.Equal("secret123", legacy!.Headers["Cookie"].Split('=')[1]);
+        Assert.Equal("legacy-proxy-pass", legacy.Proxy.Password);
+        Assert.Equal(PauseReason.None, legacy.PauseReason);
+
+        var rule = (await store.GetAllProxyRulesAsync()).Single();
+        Assert.Equal("legacy-rule-pass", rule.Proxy.Password);
+
+        // Verify raw database values actually carry the encrypted prefix.
+        await using (var rawConn = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await rawConn.OpenAsync();
+            await using var rawCmd = rawConn.CreateCommand();
+            rawCmd.CommandText = $"SELECT headers_json, proxy_password FROM downloads WHERE id = '{legacyJobId:D}';";
+            await using var r = await rawCmd.ExecuteReaderAsync();
+            Assert.True(await r.ReadAsync());
+            Assert.StartsWith("mock:v1:", r.GetString(0), StringComparison.Ordinal);
+            Assert.StartsWith("mock:v1:", r.GetString(1), StringComparison.Ordinal);
+        }
+
+        // Corrupt cipher must NEVER crash and safely decodes as empty/null.
+        var corrupt = await store.GetDownloadAsync(corruptJobId);
+        Assert.NotNull(corrupt);
+        Assert.Empty(corrupt!.Headers);
+        Assert.Null(corrupt.Proxy.Password);
+    }
+
+    [Fact]
+    public async Task SecretProtector_DpapiRoundTripAndCorruptCipher_WorkSafely()
+    {
+        var protector = SecretProtectorFactory.CreateDefault();
+        string encrypted = protector.Protect("super-secret-value");
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.StartsWith(DpapiSecretProtector.Prefix, encrypted, StringComparison.Ordinal);
+            Assert.NotEqual("super-secret-value", encrypted);
+        }
+
+        Assert.Equal("super-secret-value", protector.Unprotect(encrypted));
+        Assert.Equal("legacy-plaintext", protector.Unprotect("legacy-plaintext"));
+        Assert.Null(protector.Unprotect("dpapi:v1:!!!corrupt-base64!!!"));
+    }
+
+    [Fact]
+    public async Task DeleteQueueAndCategory_ReassignDownloadsToDefaultsWithoutOrphans()
+    {
+        await using var store = new FlowpullDbStore(_dbPath, _tempDir);
+        await store.InitializeAsync();
+
+        var defaultQueue = (await store.GetAllQueuesAsync()).First(q => q.IsDefault);
+        var defaultCategory = (await store.GetAllCategoriesAsync()).First(c => c.IsDefault);
+
+        var customQueue = new DownloadQueue(Guid.NewGuid(), "Temp Queue", 2);
+        var customCategory = new DownloadCategory(Guid.NewGuid(), "Temp Cat", null, [".xyz"]);
+        await store.UpsertQueueAsync(customQueue);
+        await store.UpsertCategoryAsync(customCategory);
+
+        var now = DateTimeOffset.UtcNow;
+        var job = new DownloadJob(
+            Guid.NewGuid(), new Uri("https://example.com/test.xyz"), null,
+            Path.Combine(_tempDir, "test.xyz"), Path.Combine(_tempDir, "test.xyz.flowpart"), "test.xyz",
+            customCategory.Id, customQueue.Id, DownloadStatus.Queued, null, 0, false,
+            null, null, null, new Dictionary<string, string>(), ProxyConfig.Direct, false, 4, 0,
+            null, null, now, now, null, 1);
+        await store.InsertDownloadAsync(job);
+
+        await store.DeleteQueueAsync(customQueue.Id);
+        await store.DeleteCategoryAsync(customCategory.Id);
+
+        var reloaded = await store.GetDownloadAsync(job.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(defaultQueue.Id, reloaded!.QueueId);
+        Assert.Equal(defaultCategory.Id, reloaded.CategoryId);
+    }
+
+    private sealed class FakePrefixSecretProtector : ISecretProtector
+    {
+        private const string Prefix = "mock:v1:";
+
+        public string Protect(string plaintext) =>
+            string.IsNullOrEmpty(plaintext) || plaintext.StartsWith(Prefix, StringComparison.Ordinal)
+                ? plaintext
+                : Prefix + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(plaintext));
+
+        public string? Unprotect(string storedValue)
+        {
+            if (string.IsNullOrEmpty(storedValue))
+            {
+                return string.Empty;
+            }
+
+            if (storedValue.StartsWith(DpapiSecretProtector.Prefix, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (!storedValue.StartsWith(Prefix, StringComparison.Ordinal))
+            {
+                return storedValue;
+            }
+
+            try
+            {
+                return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(storedValue[Prefix.Length..]));
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }

@@ -5,6 +5,6 @@ namespace Flowpull.Core.Scheduling;
 /// </summary>
 public interface IDownloadQueueController
 {
-    Task StartQueueAsync(Guid queueId, CancellationToken cancellationToken = default);
-    Task StopQueueAsync(Guid queueId, CancellationToken cancellationToken = default);
+    Task StartQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default);
+    Task StopQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default);
 }

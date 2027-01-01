@@ -15,6 +15,9 @@ public partial class MainWindow : Window
     private readonly ClipboardMonitorService _clipboardMonitor = new();
     private readonly Dictionary<Guid, DownloadProgressWindow> _progressWindows = [];
     private bool _allowRealClose;
+    private bool _deferredCloseRequested;
+
+    public Action? RequestCleanExitCallback { get; set; }
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -141,6 +144,14 @@ public partial class MainWindow : Window
         {
             e.Cancel = true;
             Hide();
+            return;
+        }
+
+        if (!_allowRealClose && !_deferredCloseRequested && RequestCleanExitCallback is not null)
+        {
+            _deferredCloseRequested = true;
+            e.Cancel = true;
+            RequestCleanExitCallback.Invoke();
             return;
         }
 
@@ -344,11 +355,92 @@ public partial class MainWindow : Window
         dlg.ShowDialog();
     }
 
+    private async void DownloadsContextMenu_Opening(object sender, ContextMenuEventArgs e)
+    {
+        try
+        {
+            var selected = GetSelectedItems();
+            MoveToQueueMenuItem.Items.Clear();
+            var queues = await _vm.Manager.Store.GetAllQueuesAsync().ConfigureAwait(true);
+            foreach (var queue in queues)
+            {
+                var mi = new MenuItem
+                {
+                    Header = queue.Name,
+                    IsEnabled = selected.Count > 0,
+                    Tag = queue.Id
+                };
+                mi.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        foreach (var item in GetSelectedItems())
+                        {
+                            await _vm.Manager.MoveDownloadToQueueAsync(item.Id, queue.Id).ConfigureAwait(true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Error("MoveToQueue", ex.Message, ex);
+                    }
+                };
+                MoveToQueueMenuItem.Items.Add(mi);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("ContextMenu", "Failed to populate queues menu.", ex);
+        }
+    }
+
+    private async void CtxRestart_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            foreach (var item in GetSelectedItems())
+            {
+                await _vm.Manager.RestartDownloadAsync(item.Id).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Restart", ex.Message, ex);
+            MessageBox.Show(this, $"Failed to restart download: {ex.Message}", "Flowpull", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void CtxSetSpeedLimit_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { Tag: string tag } || !long.TryParse(tag, out long bps))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var item in GetSelectedItems())
+            {
+                await _vm.Manager.UpdatePerDownloadRateLimitAsync(item.Id, bps).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("SpeedLimit", ex.Message, ex);
+        }
+    }
+
     private async void Queues_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new QueuesSchedulerDialog(_vm.Manager) { Owner = this };
-        dlg.ShowDialog();
-        await _vm.ReloadSidebarAsync();
+        try
+        {
+            var dlg = new QueuesSchedulerDialog(_vm.Manager) { Owner = this };
+            dlg.ShowDialog();
+            await _vm.ReloadSidebarAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Queues", ex.Message, ex);
+        }
     }
 
     private async void Settings_Click(object sender, RoutedEventArgs e)

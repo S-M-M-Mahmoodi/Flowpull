@@ -10,6 +10,9 @@ public static class DownloadErrorCodes
     public const string ContentTypeMismatch = "ContentTypeMismatch";
     public const string CorruptPayloadDetected = "CorruptPayloadDetected";
     public const string InvalidContentRange = "InvalidContentRange";
+    public const string DiskFull = "DiskFull";
+    public const string AccessDenied = "AccessDenied";
+    public const string InvalidPath = "InvalidPath";
     public const string HttpError = "HttpError";
     public const string MaxRetriesExceeded = "MaxRetriesExceeded";
     public const string Paused = "Paused";

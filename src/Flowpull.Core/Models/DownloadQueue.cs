@@ -12,7 +12,8 @@ public sealed record DownloadQueue(
     TimeOnly? ScheduleStartTime = null,
     TimeOnly? ScheduleStopTime = null,
     int ScheduleDaysMask = 0b1111111,
-    QueueStopAction StopAction = QueueStopAction.Pause)
+    QueueStopAction StopAction = QueueStopAction.Pause,
+    bool IsManuallyStopped = false)
 {
     /// <summary>
     /// Bit mask covering all seven days (bit 0 = Sunday .. bit 6 = Saturday).

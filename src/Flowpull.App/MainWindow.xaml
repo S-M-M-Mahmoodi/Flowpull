@@ -363,12 +363,24 @@
                           ItemsSource="{Binding DownloadsView}"
                           SelectedItem="{Binding SelectedDownload, Mode=TwoWay}"
                           RowHeight="{Binding RowHeight}"
-                          MouseDoubleClick="DownloadsGrid_MouseDoubleClick">
+                          MouseDoubleClick="DownloadsGrid_MouseDoubleClick"
+                          ContextMenuOpening="DownloadsContextMenu_Opening">
                     <DataGrid.ContextMenu>
                         <ContextMenu>
                             <MenuItem Header="Open Floating Details" Click="CtxShowProgress_Click" />
                             <MenuItem Header="Resume" Click="ResumeSelected_Click" />
                             <MenuItem Header="Pause" Click="PauseSelected_Click" />
+                            <MenuItem Header="Restart from Beginning" Click="CtxRestart_Click" />
+                            <Separator />
+                            <MenuItem x:Name="MoveToQueueMenuItem" Header="Move to Queue" />
+                            <MenuItem Header="Speed Limit">
+                                <MenuItem Header="Unlimited" Tag="0" Click="CtxSetSpeedLimit_Click" />
+                                <MenuItem Header="256 KB/s" Tag="262144" Click="CtxSetSpeedLimit_Click" />
+                                <MenuItem Header="512 KB/s" Tag="524288" Click="CtxSetSpeedLimit_Click" />
+                                <MenuItem Header="1 MB/s" Tag="1048576" Click="CtxSetSpeedLimit_Click" />
+                                <MenuItem Header="2 MB/s" Tag="2097152" Click="CtxSetSpeedLimit_Click" />
+                                <MenuItem Header="5 MB/s" Tag="5242880" Click="CtxSetSpeedLimit_Click" />
+                            </MenuItem>
                             <Separator />
                             <MenuItem Header="Open File" Click="CtxOpenFile_Click" />
                             <MenuItem Header="Show in Folder" Click="CtxOpenFolder_Click" />

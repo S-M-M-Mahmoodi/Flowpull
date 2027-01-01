@@ -45,9 +45,10 @@ public sealed class DownloadEngine
 
         int maxConnections = request.GetEffectiveMaxConnections();
         int initialConnections = request.GetEffectiveInitialConnections();
-        var perDownloadLimiter = request.PerDownloadRateLimitBytesPerSecond > 0
-            ? new ByteRateLimiter(request.PerDownloadRateLimitBytesPerSecond)
-            : null;
+        var perDownloadLimiter = request.PerDownloadRateLimiter ??
+            (request.PerDownloadRateLimitBytesPerSecond > 0
+                ? new ByteRateLimiter(request.PerDownloadRateLimitBytesPerSecond)
+                : null);
         var limiter = new CompositeByteRateLimiter(_globalRateLimiter, perDownloadLimiter);
         var adaptive = new AdaptiveConcurrencyController(
             initialConnections,
@@ -505,11 +506,113 @@ public sealed class DownloadEngine
             DisposeProbeResources(ref probeStream, ref probeResponse, ref probeClient, ref initialChunk);
             var cps = coordinator.SnapshotCheckpoints();
             await SafeCheckpointAsync(request, coordinator, metadata, CancellationToken.None).ConfigureAwait(false);
-            return new DownloadResult(false, request.DestinationPath, coordinator.GetDownloadedBytes(), metadata, DownloadErrorCodes.HttpError, ex.Message, cps);
+            return new DownloadResult(false, request.DestinationPath, coordinator.GetDownloadedBytes(), metadata, ClassifyExceptionErrorCode(ex), ex.Message, cps);
         }
         finally
         {
             DisposeProbeResources(ref probeStream, ref probeResponse, ref probeClient, ref initialChunk);
+        }
+    }
+
+    /// <summary>
+    /// Classifies filesystem and transport exceptions into stable <see cref="DownloadErrorCodes"/> values.
+    /// </summary>
+    public static string ClassifyExceptionErrorCode(Exception ex)
+    {
+        if (ex is UnauthorizedAccessException)
+        {
+            return DownloadErrorCodes.AccessDenied;
+        }
+
+        if (ex is PathTooLongException or NotSupportedException or DirectoryNotFoundException or ArgumentException)
+        {
+            return DownloadErrorCodes.InvalidPath;
+        }
+
+        if (ex is IOException ioEx)
+        {
+            int win32Code = ioEx.HResult & 0xFFFF;
+            if (win32Code is 112 or 39 ||
+                ioEx.Message.Contains("not enough space", StringComparison.OrdinalIgnoreCase) ||
+                ioEx.Message.Contains("disk full", StringComparison.OrdinalIgnoreCase) ||
+                ioEx.Message.Contains("no space left", StringComparison.OrdinalIgnoreCase))
+            {
+                return DownloadErrorCodes.DiskFull;
+            }
+        }
+
+        return DownloadErrorCodes.HttpError;
+    }
+
+    /// <summary>
+    /// Performs a lightweight single-GET metadata probe (<c>Range: bytes=0-0</c>) for UI preview
+    /// (filename from Content-Disposition, total size, and Range resumability).
+    /// </summary>
+    public async Task<ResourceMetadata?> ProbeMetadataAsync(
+        Uri url,
+        ProxyConfig? proxy = null,
+        IReadOnlyDictionary<string, string>? headers = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(url);
+        var effectiveProxy = proxy ?? ProxyConfig.Direct;
+        TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(10);
+
+        var probeRequest = new DownloadRequest
+        {
+            Url = url,
+            DestinationPath = Path.Combine(Path.GetTempPath(), "flowpull_probe.tmp"),
+            Headers = headers,
+            Proxy = effectiveProxy,
+            ConnectTimeout = effectiveTimeout
+        };
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(effectiveTimeout);
+
+        using var client = WorkerHttpClientFactory.CreateClient(probeRequest);
+        var (response, finalUri) = await HttpRequestHelper.SendWithRedirectsAsync(
+            client,
+            url,
+            rangeStart: 0,
+            rangeEnd: 0,
+            customHeaders: headers,
+            maxRedirects: probeRequest.MaxRedirects,
+            cancellationToken: cts.Token).ConfigureAwait(false);
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.PartialContent)
+            {
+                return null;
+            }
+
+            bool supportsRange = false;
+            long? totalLength = null;
+
+            if (response.StatusCode == HttpStatusCode.PartialContent)
+            {
+                var parsed = ResponseValidator.ParseContentRange(response.Content.Headers.ContentRange?.ToString());
+                if (parsed.HasValue && parsed.Value.TotalLength.HasValue)
+                {
+                    supportsRange = true;
+                    totalLength = parsed.Value.TotalLength.Value;
+                }
+            }
+            else
+            {
+                totalLength = response.Content.Headers.ContentLength;
+            }
+
+            return new ResourceMetadata(
+                finalUri,
+                totalLength,
+                supportsRange,
+                ResponseValidator.GetETag(response),
+                response.Content.Headers.LastModified,
+                response.Content.Headers.ContentType?.MediaType,
+                ResponseValidator.ExtractFileName(response, finalUri));
         }
     }
 

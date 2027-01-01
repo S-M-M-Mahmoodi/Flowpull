@@ -23,7 +23,11 @@ public partial class AddDownloadDialog : Window
     private readonly DownloadManager _manager;
     private readonly AddDownloadPrefill? _prefill;
     private IReadOnlyList<ProxyRule> _rules = [];
+    private IReadOnlyList<DownloadCategory> _categories = [];
     private AppSettings _settings = new();
+    private CancellationTokenSource? _probeCts;
+    private bool _userEditedFileName;
+    private bool _isLoaded;
 
     public AddDownloadDialog(DownloadManager manager, Uri? prefillUrl = null)
         : this(manager, prefillUrl is not null ? new AddDownloadPrefill(prefillUrl) : null)
@@ -48,6 +52,14 @@ public partial class AddDownloadDialog : Window
         }
 
         Loaded += async (_, _) => await LoadMetadataAsync();
+        Closed += (_, _) => CancelPendingProbe();
+        FileNameTextBox.TextChanged += (_, _) =>
+        {
+            if (FileNameTextBox.IsKeyboardFocusWithin)
+            {
+                _userEditedFileName = true;
+            }
+        };
     }
 
     public bool IsModeless { get; set; }
@@ -59,6 +71,7 @@ public partial class AddDownloadDialog : Window
         _settings = await _manager.Store.GetSettingsAsync().ConfigureAwait(true);
         _rules = await _manager.Store.GetAllProxyRulesAsync().ConfigureAwait(true);
         var categories = await _manager.Store.GetAllCategoriesAsync().ConfigureAwait(true);
+        _categories = categories;
         var queues = await _manager.Store.GetAllQueuesAsync().ConfigureAwait(true);
 
         MaxConnsTextBox.Text = _settings.DefaultMaxConnections.ToString();
@@ -106,6 +119,7 @@ public partial class AddDownloadDialog : Window
             }
         }
 
+        _isLoaded = true;
         UpdateMatchedRulePreview();
         if (_prefill is null)
         {
@@ -115,6 +129,7 @@ public partial class AddDownloadDialog : Window
         {
             FileNameTextBox.Focus();
             FileNameTextBox.SelectAll();
+            ScheduleServerProbe(immediate: true);
         }
     }
 
@@ -150,7 +165,142 @@ public partial class AddDownloadDialog : Window
         return bestCategory;
     }
 
-    private void UrlTextBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateMatchedRulePreview();
+    private void UrlTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateMatchedRulePreview();
+        if (_isLoaded)
+        {
+            ScheduleServerProbe(immediate: false);
+        }
+    }
+
+    private void CancelPendingProbe()
+    {
+        var cts = _probeCts;
+        _probeCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void ScheduleServerProbe(bool immediate)
+    {
+        CancelPendingProbe();
+        if (ServerInfoText is null)
+        {
+            return;
+        }
+
+        if (!Uri.TryCreate(UrlTextBox.Text.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+        {
+            ServerInfoText.Text = string.Empty;
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _probeCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!immediate)
+                {
+                    await Task.Delay(450, token).ConfigureAwait(false);
+                }
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        ServerInfoText.Text = "Probing server...";
+                    }
+                });
+
+                var resolvedProxy = ProxyRuleMatcher.Resolve(uri, _rules, _settings.DefaultProxy).Proxy;
+                var meta = await _manager.Engine.ProbeMetadataAsync(
+                    uri,
+                    resolvedProxy,
+                    _prefill?.Headers,
+                    TimeSpan.FromSeconds(8),
+                    token).ConfigureAwait(false);
+
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (meta is null)
+                    {
+                        ServerInfoText.Text = string.Empty;
+                        return;
+                    }
+
+                    var parts = new List<string>();
+                    if (meta.TotalLength.HasValue && meta.TotalLength.Value > 0)
+                    {
+                        parts.Add($"Size: {FormatHelper.FormatBytes(meta.TotalLength.Value)}");
+                    }
+
+                    parts.Add(meta.SupportsRange ? "Resumable" : "Non-resumable");
+                    if (!string.IsNullOrWhiteSpace(meta.SuggestedFileName))
+                    {
+                        parts.Add($"File: {meta.SuggestedFileName}");
+                        if (!_userEditedFileName && string.IsNullOrWhiteSpace(FileNameTextBox.Text))
+                        {
+                            FileNameTextBox.Text = meta.SuggestedFileName;
+                            var matched = FindMatchingCategory(meta.SuggestedFileName, _categories);
+                            if (matched is not null)
+                            {
+                                CategoryCombo.SelectedItem = matched;
+                                if (!string.IsNullOrWhiteSpace(matched.SaveDirectory))
+                                {
+                                    SaveDirTextBox.Text = matched.SaveDirectory;
+                                }
+                            }
+                        }
+                    }
+
+                    ServerInfoText.Text = string.Join(" · ", parts);
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                try
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!token.IsCancellationRequested)
+                        {
+                            ServerInfoText.Text = string.Empty;
+                        }
+                    });
+                }
+                catch
+                {
+                }
+            }
+        }, CancellationToken.None);
+    }
 
     private void ProxyModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -258,29 +408,38 @@ public partial class AddDownloadDialog : Window
         var selectedCategory = CategoryCombo.SelectedItem as DownloadCategory;
         var selectedQueue = QueueCombo.SelectedItem as DownloadQueue;
 
-        CreatedJob = await _manager.AddDownloadAsync(new AddDownloadOptions
+        try
         {
-            Url = uri,
-            FileName = EmptyToNull(FileNameTextBox.Text),
-            DestinationDirectory = EmptyToNull(SaveDirTextBox.Text),
-            CategoryId = selectedCategory?.Id,
-            QueueId = selectedQueue?.Id,
-            ProxyOverride = proxyOverride,
-            Headers = _prefill?.Headers is { Count: > 0 }
-                ? new Dictionary<string, string>(_prefill.Headers, StringComparer.OrdinalIgnoreCase)
-                : null,
-            MaxConnections = maxConns,
-            PerDownloadRateLimitBytesPerSecond = kbLimit * 1024,
-            StartImmediately = startImmediately
-        }).ConfigureAwait(true);
+            CancelPendingProbe();
+            CreatedJob = await _manager.AddDownloadAsync(new AddDownloadOptions
+            {
+                Url = uri,
+                FileName = EmptyToNull(FileNameTextBox.Text),
+                DestinationDirectory = EmptyToNull(SaveDirTextBox.Text),
+                CategoryId = selectedCategory?.Id,
+                QueueId = selectedQueue?.Id,
+                ProxyOverride = proxyOverride,
+                Headers = _prefill?.Headers is { Count: > 0 }
+                    ? new Dictionary<string, string>(_prefill.Headers, StringComparer.OrdinalIgnoreCase)
+                    : null,
+                MaxConnections = maxConns,
+                PerDownloadRateLimitBytesPerSecond = kbLimit * 1024,
+                StartImmediately = startImmediately
+            }).ConfigureAwait(true);
 
-        DownloadAdded?.Invoke(CreatedJob);
-        if (!IsModeless)
-        {
-            DialogResult = true;
+            DownloadAdded?.Invoke(CreatedJob);
+            if (!IsModeless)
+            {
+                DialogResult = true;
+            }
+
+            Close();
         }
-
-        Close();
+        catch (Exception ex)
+        {
+            AppLogger.Error("AddDownload", ex.Message, ex);
+            ErrorText.Text = $"Could not add download: {ex.Message}";
+        }
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)

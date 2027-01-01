@@ -31,7 +31,8 @@ public sealed record DownloadJob(
     DateTimeOffset CreatedUtc,
     DateTimeOffset UpdatedUtc,
     DateTimeOffset? CompletedUtc,
-    int SortOrder)
+    int SortOrder,
+    PauseReason PauseReason = PauseReason.None)
 {
     public ResourceMetadata? ToKnownMetadata()
     {

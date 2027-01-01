@@ -1,3 +1,5 @@
+using Flowpull.Engine.RateLimiting;
+
 namespace Flowpull.Engine.Models;
 
 /// <summary>
@@ -19,6 +21,7 @@ public sealed record DownloadRequest
     public int InitialConnections { get; init; } = DefaultInitialConnections;
     public long MinSplitSizeBytes { get; init; } = DefaultMinSplitSizeBytes;
     public long PerDownloadRateLimitBytesPerSecond { get; init; }
+    public ByteRateLimiter? PerDownloadRateLimiter { get; init; }
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(15);
     public TimeSpan ReadTimeout { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan StallTimeout { get; init; } = TimeSpan.FromSeconds(8);

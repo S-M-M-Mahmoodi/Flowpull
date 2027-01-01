@@ -94,13 +94,13 @@ public sealed class QueueSchedulerTests : IDisposable
         public List<Guid> Started { get; } = [];
         public List<Guid> Stopped { get; } = [];
 
-        public Task StartQueueAsync(Guid queueId, CancellationToken cancellationToken = default)
+        public Task StartQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default)
         {
             Started.Add(queueId);
             return Task.CompletedTask;
         }
 
-        public Task StopQueueAsync(Guid queueId, CancellationToken cancellationToken = default)
+        public Task StopQueueAsync(Guid queueId, bool triggeredBySchedule = false, CancellationToken cancellationToken = default)
         {
             Stopped.Add(queueId);
             return Task.CompletedTask;

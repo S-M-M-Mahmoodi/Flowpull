@@ -280,8 +280,22 @@ internal static class ResponseValidator
 
         string? normalizedType = NormalizeMediaType(responseContentType);
         string? baselineType = NormalizeMediaType(baseline?.ContentType);
+        bool urlExpectsText = HasTextExtension(url);
+        string urlExt = Path.GetExtension(url.AbsolutePath);
+        bool hasNonTextExtension = !string.IsNullOrEmpty(urlExt) && !urlExpectsText && !HasHtmlExtension(url);
+
+        // Respect text/html responses when the URL has no conflicting binary extension (e.g. https://example.com/, /about).
+        bool expectsHtml = string.Equals(baselineType, "text/html", StringComparison.Ordinal) ||
+                           string.Equals(baselineType, "application/xhtml+xml", StringComparison.Ordinal) ||
+                           HasHtmlExtension(url) ||
+                           (baselineType is null && !hasNonTextExtension && !urlExpectsText &&
+                            (string.Equals(normalizedType, "text/html", StringComparison.Ordinal) ||
+                             string.Equals(normalizedType, "application/xhtml+xml", StringComparison.Ordinal)));
+
         bool expectsTextOrHtml = IsTextOrMarkupMediaType(baselineType) ||
-                                 (baselineType is null && (IsTextOrMarkupMediaType(normalizedType) || HasTextExtension(url)));
+                                 urlExpectsText ||
+                                 expectsHtml ||
+                                 (baselineType is null && !hasNonTextExtension && IsTextOrMarkupMediaType(normalizedType));
 
         // Inspect at most the first 1024 bytes for disguised HTML/plain-text error payloads.
         int inspectLength = Math.Min(buffer.Length, 1024);
@@ -296,14 +310,18 @@ internal static class ResponseValidator
         string lower = text.ToLowerInvariant();
 
         // Check for HTML error pages when caller does not expect HTML.
-        bool expectsHtml = string.Equals(baselineType, "text/html", StringComparison.Ordinal) ||
-                           string.Equals(baselineType, "application/xhtml+xml", StringComparison.Ordinal) ||
-                           HasHtmlExtension(url);
-
         if (!expectsHtml)
         {
             foreach (string marker in HtmlMarkers)
             {
+                // Legitimate small text/log/json files may mention "<body" or "<head>" inline.
+                // Only reject full-document prefixes on text-extension initial responses.
+                if (urlExpectsText && requestedStart == 0 &&
+                    marker is not ("<!doctype html" or "<html"))
+                {
+                    continue;
+                }
+
                 if (lower.StartsWith(marker, StringComparison.Ordinal) ||
                     (lower.Contains(marker, StringComparison.Ordinal) && (!expectsTextOrHtml || requestedStart > 0 || reachedEof)))
                 {
@@ -315,22 +333,16 @@ internal static class ResponseValidator
         }
 
         // Check for plain-text server throttling/error messages disguised as 200/206 payloads.
-        bool isShortOrMismatch = reachedEof ||
-                                 (expectedTotalLength.HasValue && expectedTotalLength.Value > 0 && buffer.Length < 4096 && expectedTotalLength.Value < 4096) ||
-                                 !expectsTextOrHtml;
+        bool checkErrorSignatures = !expectsTextOrHtml ||
+                                    requestedStart > 0 ||
+                                    (expectedTotalLength.HasValue && expectedTotalLength.Value >= 4096 && reachedEof && buffer.Length < 4096);
 
-        if (isShortOrMismatch && (requestedStart == 0 || !expectsTextOrHtml || reachedEof))
+        if (checkErrorSignatures)
         {
             foreach (string sig in ErrorTextSignatures)
             {
                 if (lower.Contains(sig, StringComparison.Ordinal))
                 {
-                    // Avoid false positive on legitimate large non-EOF text files matching a stray word.
-                    if (expectsTextOrHtml && !reachedEof && buffer.Length >= 512)
-                    {
-                        continue;
-                    }
-
                     return ValidationResult.Recoverable(
                         DownloadErrorCodes.CorruptPayloadDetected,
                         $"Detected disguised server error payload containing '{sig}'.");

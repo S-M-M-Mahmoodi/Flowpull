@@ -1,9 +1,9 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 
 #ifndef SourceDir
-  #define SourceDir "..\artifacts\Flowpull-v1.0.0-win-x64-standalone"
+  #define SourceDir "..\artifacts\Flowpull-v1.0.1-win-x64-standalone"
 #endif
 
 #ifndef OutputDir
@@ -11,7 +11,7 @@
 #endif
 
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "Flowpull-v1.0.0-win-x64-standalone-setup"
+  #define OutputBaseFilename "Flowpull-v1.0.1-win-x64-standalone-setup"
 #endif
 
 #ifndef EditionLabel

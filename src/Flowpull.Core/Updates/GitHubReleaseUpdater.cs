@@ -148,7 +148,7 @@ public sealed partial class GitHubReleaseUpdater : IGitHubReleaseUpdater, IDispo
         var ver = typeof(GitHubReleaseUpdater).Assembly.GetName().Version;
         if (ver is null)
         {
-            return "1.0.0";
+            return "1.0.1";
         }
 
         int build = Math.Max(0, ver.Build);
@@ -599,6 +599,15 @@ public sealed partial class GitHubReleaseUpdater : IGitHubReleaseUpdater, IDispo
                     }
                     Copy-Item -LiteralPath $sf.FullName -Destination $dest -Force
                 }
+                try {
+                    $backupsRoot = Split-Path -Path $backupDir -Parent
+                    if (Test-Path -LiteralPath $backupsRoot) {
+                        Get-ChildItem -LiteralPath $backupsRoot -Directory -Filter 'backup_*' |
+                            Sort-Object Name -Descending |
+                            Select-Object -Skip 2 |
+                            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
             }
             catch {
                 $errMsg = $_.Exception.Message
