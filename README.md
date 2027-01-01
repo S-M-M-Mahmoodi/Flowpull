@@ -25,8 +25,8 @@ Pre-built binaries and installers are built for **Windows 10 / 11 (x64)** (see t
 
 | Package | Approx. Size | .NET 10 Required? | Notes |
 | :--- | :---: | :---: | :--- |
-| **`Flowpull-v1.0.0-win-x64-Setup.exe`** *(Recommended)* | ~52.4 MB | **No** (bundles .NET 10 runtime) | Per-user Inno Setup installer (`%LocalAppData%\Programs\Flowpull`), zero UAC prompt, offline-ready |
-| **`Flowpull-v1.0.0-win-x64-FrameworkDependent-Setup.exe`** | ~3.4 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight per-user installer; preserves database across upgrades |
+| **`Flowpull-v1.0.0-win-x64-standalone-setup.exe`** *(Recommended)* | ~52.4 MB | **No** (bundles .NET 10 runtime) | Per-user Inno Setup installer (`%LocalAppData%\Programs\Flowpull`), zero UAC prompt, offline-ready |
+| **`Flowpull-v1.0.0-win-x64-setup.exe`** | ~3.4 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight per-user installer; preserves database across upgrades |
 | **`Flowpull-v1.0.0-win-x64-standalone-portable.zip`** | ~100.2 MB | **No** (bundles .NET 10 runtime) | Portable self-contained single-file `Flowpull.exe` and `Flowpull.NativeHost.exe` |
 | **`Flowpull-v1.0.0-win-x64-portable.zip`** | ~2.1 MB | **Yes** ([.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)) | Lightweight portable archive |
 

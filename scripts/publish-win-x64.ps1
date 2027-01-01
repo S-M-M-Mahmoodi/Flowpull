@@ -134,13 +134,13 @@ if ($CreateInstaller) {
         if ($LASTEXITCODE -ne 0) { throw "Installer staging App publish failed." }
         Copy-CommonExtras -TargetDir $StageDir
 
-        $StandaloneSetupBase = "Flowpull-v$Version-win-x64-Setup"
+        $StandaloneSetupBase = "Flowpull-v$Version-win-x64-standalone-setup"
         Write-Host "--- Compiling $StandaloneSetupBase.exe ---"
         & $Iscc "/DAppVersion=$Version" "/DSourceDir=$StageDir" "/DOutputDir=$ArtifactsDir" "/DOutputBaseFilename=$StandaloneSetupBase" "/DEditionLabel=Standalone" "/DRepoRoot=$RepoRoot" $IssPath
         if ($LASTEXITCODE -ne 0) { throw "Standalone installer compilation failed." }
         $InstallerFiles += (Join-Path $ArtifactsDir "$StandaloneSetupBase.exe")
 
-        $FdSetupBase = "Flowpull-v$Version-win-x64-FrameworkDependent-Setup"
+        $FdSetupBase = "Flowpull-v$Version-win-x64-setup"
         Write-Host "--- Compiling $FdSetupBase.exe ---"
         & $Iscc "/DAppVersion=$Version" "/DSourceDir=$FdDir" "/DOutputDir=$ArtifactsDir" "/DOutputBaseFilename=$FdSetupBase" "/DEditionLabel=Framework-Dependent" "/DRepoRoot=$RepoRoot" $IssPath
         if ($LASTEXITCODE -ne 0) { throw "Framework-dependent installer compilation failed." }
@@ -158,8 +158,8 @@ if ($CreateZip -or $CreateInstaller) {
     $DistNames = @(
         "Flowpull-v$Version-win-x64-portable.zip",
         "Flowpull-v$Version-win-x64-standalone-portable.zip",
-        "Flowpull-v$Version-win-x64-Setup.exe",
-        "Flowpull-v$Version-win-x64-FrameworkDependent-Setup.exe"
+        "Flowpull-v$Version-win-x64-standalone-setup.exe",
+        "Flowpull-v$Version-win-x64-setup.exe"
     )
     $sumLines = @()
     foreach ($name in $DistNames) {

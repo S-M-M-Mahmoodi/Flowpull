@@ -11,7 +11,7 @@
 #endif
 
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "Flowpull-v1.0.0-win-x64-Setup"
+  #define OutputBaseFilename "Flowpull-v1.0.0-win-x64-standalone-setup"
 #endif
 
 #ifndef EditionLabel

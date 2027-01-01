@@ -69,7 +69,23 @@ public sealed class GitHubReleaseUpdaterTests
         Assert.Equal(UpdatePackageKind.Zip, fdZipKind);
         Assert.Equal("Flowpull-v0.3.0-win-x64.zip", fdZip?.Name);
 
-        // Installer EXE selection
+        // Installer EXE selection (new symmetric naming)
+        var symmetricAssets = new ReleaseAssetInfo[]
+        {
+            new("Flowpull-v0.3.0-win-x64-standalone-setup.exe", "https://github.com/S-M-M-Mahmoodi/Flowpull/releases/download/v0.3.0/sa-setup.exe", 55_000_000, null),
+            new("Flowpull-v0.3.0-win-x64-setup.exe", "https://github.com/S-M-M-Mahmoodi/Flowpull/releases/download/v0.3.0/fd-setup.exe", 3_600_000, null),
+            new("Flowpull-v0.3.0-win-x64-standalone-portable.zip", "https://github.com/S-M-M-Mahmoodi/Flowpull/releases/download/v0.3.0/sa.zip", 105_000_000, null),
+            new("Flowpull-v0.3.0-win-x64-portable.zip", "https://github.com/S-M-M-Mahmoodi/Flowpull/releases/download/v0.3.0/fd.zip", 2_100_000, null)
+        };
+        var (saSym, saSymKind) = GitHubReleaseUpdater.SelectReleaseAsset(symmetricAssets, FlowpullInstallFlavor.Standalone, preferInstaller: true);
+        Assert.Equal(UpdatePackageKind.InstallerExe, saSymKind);
+        Assert.Equal("Flowpull-v0.3.0-win-x64-standalone-setup.exe", saSym?.Name);
+
+        var (fdSym, fdSymKind) = GitHubReleaseUpdater.SelectReleaseAsset(symmetricAssets, FlowpullInstallFlavor.FrameworkDependent, preferInstaller: true);
+        Assert.Equal(UpdatePackageKind.InstallerExe, fdSymKind);
+        Assert.Equal("Flowpull-v0.3.0-win-x64-setup.exe", fdSym?.Name);
+
+        // Installer EXE selection (legacy naming)
         var (saInst, saInstKind) = GitHubReleaseUpdater.SelectReleaseAsset(assets, FlowpullInstallFlavor.Standalone, preferInstaller: true);
         Assert.Equal(UpdatePackageKind.InstallerExe, saInstKind);
         Assert.Equal("Flowpull-v0.3.0-win-x64-Setup.exe", saInst?.Name);

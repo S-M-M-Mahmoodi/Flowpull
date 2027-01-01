@@ -17,8 +17,8 @@ First public release of **Flowpull** — a lightweight, local-first, zero-teleme
 
 | File | Size | .NET 10 Required? | SHA-256 |
 | :--- | :---: | :---: | :--- |
-| `Flowpull-v1.0.0-win-x64-Setup.exe` *(Recommended)* | 52.42 MB | No | `6d5c1d590b7a0cea9d64f0ad0907086dc52e719621867bee93bbe71ff791b8ea` |
-| `Flowpull-v1.0.0-win-x64-FrameworkDependent-Setup.exe` | 3.43 MB | Yes | `c50fefeb51bad2ebc5380927faa4724d0176711c93e903cadd4dd4e8e755190f` |
+| `Flowpull-v1.0.0-win-x64-standalone-setup.exe` *(Recommended)* | 52.42 MB | No | `6d5c1d590b7a0cea9d64f0ad0907086dc52e719621867bee93bbe71ff791b8ea` |
+| `Flowpull-v1.0.0-win-x64-setup.exe` | 3.43 MB | Yes | `c50fefeb51bad2ebc5380927faa4724d0176711c93e903cadd4dd4e8e755190f` |
 | `Flowpull-v1.0.0-win-x64-standalone-portable.zip` | 100.16 MB | No | `5845b630e0ad6d5537c6a72e12dbb8dd8e89ddeb014ed1195a3be302bca6534c` |
 | `Flowpull-v1.0.0-win-x64-portable.zip` | 2.05 MB | Yes | `7d72b595f47b06d09715ba0c7090997406bdda1123e59d14c2f9b3c3c253e784` |
 

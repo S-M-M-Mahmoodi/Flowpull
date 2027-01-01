@@ -300,17 +300,25 @@ public sealed partial class GitHubReleaseUpdater : IGitHubReleaseUpdater, IDispo
             return null;
         }
 
-        if (flavor == FlowpullInstallFlavor.FrameworkDependent)
+        if (flavor == FlowpullInstallFlavor.Standalone)
         {
             return installers.FirstOrDefault(a =>
-                       a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
+                       a.Name.Contains("standalone", StringComparison.OrdinalIgnoreCase) &&
+                       a.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase))
+                   ?? installers.FirstOrDefault(a => a.Name.Contains("standalone", StringComparison.OrdinalIgnoreCase))
+                   ?? installers.FirstOrDefault(a =>
+                       a.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase) &&
+                       !a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
+                   ?? installers.FirstOrDefault(a => !a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
                    ?? installers[0];
         }
 
         return installers.FirstOrDefault(a =>
+                   a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
+               ?? installers.FirstOrDefault(a =>
                    a.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase) &&
-                   !a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
-               ?? installers.FirstOrDefault(a => !a.Name.Contains("FrameworkDependent", StringComparison.OrdinalIgnoreCase))
+                   !a.Name.Contains("standalone", StringComparison.OrdinalIgnoreCase))
+               ?? installers.FirstOrDefault(a => !a.Name.Contains("standalone", StringComparison.OrdinalIgnoreCase))
                ?? installers[0];
     }
 
