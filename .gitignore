@@ -1,0 +1,22 @@
+## .NET / Visual Studio
+bin/
+obj/
+artifacts/
+.vs/
+*.user
+*.suo
+*.cache
+TestResults/
+
+## Local runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+*.flowpart
+
+## Extension build outputs
+extension/node_modules/
+extension/dist/
+extension/dist-test/

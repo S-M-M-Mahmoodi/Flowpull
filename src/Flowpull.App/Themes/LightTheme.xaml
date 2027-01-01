@@ -1,0 +1,63 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Offline native Windows fonts -->
+    <FontFamily x:Key="UiFontFamily">Segoe UI Variable Text, Segoe UI</FontFamily>
+    <FontFamily x:Key="DisplayFontFamily">Segoe UI Variable Display, Segoe UI Semibold, Segoe UI</FontFamily>
+    <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas</FontFamily>
+
+    <!-- Surfaces (clean Prism Light palette) -->
+    <SolidColorBrush x:Key="WindowCanvasBrush" Color="#E8EAEF" />
+    <SolidColorBrush x:Key="AppBackgroundBrush" Color="#FBFBFD" />
+    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#F2F3F7" />
+    <SolidColorBrush x:Key="TopbarBackgroundBrush" Color="#FBFBFD" />
+    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="CardElevatedBrush" Color="#F4F5F9" />
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#EAEBF2" />
+    <SolidColorBrush x:Key="InputBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="PopupBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="BorderSubtleBrush" Color="#14101428" />
+    <SolidColorBrush x:Key="BorderStrongBrush" Color="#28101428" />
+    <SolidColorBrush x:Key="DividerBrush" Color="#10101428" />
+
+    <RadialGradientBrush x:Key="SidebarAmbientBrush" Center="0.1,0.0" RadiusX="1.1" RadiusY="0.55">
+        <GradientStop Color="#1A5653EA" Offset="0" />
+        <GradientStop Color="#0D2F8FF0" Offset="0.45" />
+        <GradientStop Color="#00F2F3F7" Offset="1" />
+    </RadialGradientBrush>
+
+    <!-- Text -->
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#111318" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#4A4F5C" />
+    <SolidColorBrush x:Key="TextMutedBrush" Color="#6A7080" />
+
+    <!-- Accents -->
+    <SolidColorBrush x:Key="AccentPrimaryBrush" Color="#5653EA" />
+    <SolidColorBrush x:Key="AccentPrimaryHoverBrush" Color="#4946DB" />
+    <SolidColorBrush x:Key="AccentTextBrush" Color="#4F4BE0" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#1C5653EA" />
+    <SolidColorBrush x:Key="AccentBorderBrush" Color="#455653EA" />
+    <SolidColorBrush x:Key="AccentSecondaryBrush" Color="#2F8FF0" />
+
+    <!-- Semantics -->
+    <SolidColorBrush x:Key="SuccessBrush" Color="#16A34A" />
+    <SolidColorBrush x:Key="SuccessSoftBrush" Color="#1816A34A" />
+    <SolidColorBrush x:Key="WarningBrush" Color="#D97706" />
+    <SolidColorBrush x:Key="WarningSoftBrush" Color="#18D97706" />
+    <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+    <SolidColorBrush x:Key="DangerSoftBrush" Color="#18DC2626" />
+    <SolidColorBrush x:Key="InfoBrush" Color="#0284C7" />
+    <SolidColorBrush x:Key="InfoSoftBrush" Color="#180284C7" />
+
+    <!-- Rows & Scrollbars -->
+    <SolidColorBrush x:Key="RowSelectedBrush" Color="#1A5653EA" />
+    <SolidColorBrush x:Key="RowHoverBrush" Color="#08101428" />
+    <SolidColorBrush x:Key="RowAltBrush" Color="#03101428" />
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#C5CAD6" />
+    <SolidColorBrush x:Key="TrackBrush" Color="#E5E8F0" />
+
+    <!-- Chart Colors -->
+    <Color x:Key="ChartPrimaryColor">#5653EA</Color>
+    <Color x:Key="ChartSecondaryColor">#2F8FF0</Color>
+    <Color x:Key="ChartGridColor">#14101428</Color>
+    <Color x:Key="ChartLabelColor">#6A7080</Color>
+</ResourceDictionary>

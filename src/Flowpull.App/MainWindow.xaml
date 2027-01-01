@@ -1,0 +1,693 @@
+<Window x:Class="Flowpull.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Flowpull.App.Controls"
+        xmlns:services="clr-namespace:Flowpull.App.Services"
+        Title="Flowpull"
+        Width="1360"
+        Height="800"
+        MinWidth="1020"
+        MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowCanvasBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{DynamicResource UiFontFamily}"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
+        <services:InverseBoolToVisibilityConverter x:Key="InvBoolToVis" />
+        <services:ResourceKeyToGeometryConverter x:Key="IconConverter" />
+    </Window.Resources>
+
+    <!-- Original 3-Zone Flowpull Architecture: Left Rail | Center Workspace + Telemetry Ribbon | Right Inspector Drawer -->
+    <Grid Background="{DynamicResource WindowCanvasBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <!-- ==================== ZONE 1: LEFT NAVIGATION RAIL ==================== -->
+        <Border Grid.Column="0"
+                Width="{Binding SidebarWidth}"
+                Visibility="{Binding IsSidebarCollapsed, Converter={StaticResource InvBoolToVis}}"
+                Background="{DynamicResource SidebarBackgroundBrush}"
+                BorderBrush="{DynamicResource DividerBrush}"
+                BorderThickness="0,0,1,0">
+            <Grid>
+                <Rectangle Fill="{DynamicResource SidebarAmbientBrush}" IsHitTestVisible="False" />
+
+                <DockPanel Margin="12,14,12,12">
+                    <!-- Brand Header -->
+                    <DockPanel DockPanel.Dock="Top" Margin="2,0,0,14">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource ToolbarIconButtonStyle}" Width="26" Height="26" ToolTip="Collapse rail" Click="ToggleSidebar_Click">
+                            <Path Data="{StaticResource IconSidebarCollapse}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                        </Button>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Image Source="pack://application:,,,/Assets/Flowpull.png" Width="28" Height="28" RenderOptions.BitmapScalingMode="HighQuality" />
+                            <StackPanel Margin="9,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="Flowpull" FontFamily="{DynamicResource DisplayFontFamily}" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="LOCAL • ZERO TELEMETRY" FontSize="8.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="0,-1,0,0" />
+                            </StackPanel>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- Primary Action CTA inside Rail -->
+                    <Grid DockPanel.Dock="Top" Margin="0,0,0,16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="6" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button Grid.Column="0" Style="{StaticResource PrimaryButtonStyle}" Height="33" Click="AddUrl_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource IconPlus}" Stroke="#FFFFFF" StrokeThickness="2" Width="11.5" Height="11.5" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                <TextBlock Text="New Download" FontSize="12" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Height="33" Width="34" Padding="0" ToolTip="Batch &amp; Pattern Import" Click="BatchImport_Click">
+                            <Path Data="{StaticResource IconLayers}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                        </Button>
+                    </Grid>
+
+                    <!-- Rail Footer: Tool Shortcuts + IPC Status -->
+                    <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                        <Rectangle Height="1" Fill="{DynamicResource DividerBrush}" Margin="2,0,2,10" />
+                        <UniformGrid Columns="4" Margin="0,0,0,10">
+                            <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Proxy Rules" Click="ProxyRules_Click">
+                                <Path Data="{StaticResource IconShield}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Queues &amp; Scheduler" Click="Queues_Click">
+                                <Path Data="{StaticResource IconClock}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Toggle Dark / Light Theme" Click="ToggleTheme_Click">
+                                <Path Data="{Binding ThemeIconKey, Converter={StaticResource IconConverter}}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="Auto" Height="30" ToolTip="Settings" Click="Settings_Click">
+                                <Path Data="{StaticResource IconSettings}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                            </Button>
+                        </UniformGrid>
+                        <Border Background="{DynamicResource CardBackgroundBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Padding="9,6">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding CurrentVersionText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="6.5" Height="6.5" Fill="{DynamicResource SuccessBrush}" Margin="0,0,7,0" />
+                                    <TextBlock Text="IPC Ready" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- Scrollable Nav Lists -->
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <StackPanel>
+                            <TextBlock Text="LIBRARY" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="9,0,0,5" />
+                            <ItemsControl ItemsSource="{Binding PrimaryFilters}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <RadioButton Style="{StaticResource NavRadioStyle}" HorizontalContentAlignment="Stretch" GroupName="SidebarFilter" IsChecked="{Binding IsSelected, Mode=OneWay}" Click="SidebarFilter_Click">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Path Data="{Binding IconKey, Converter={StaticResource IconConverter}}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.5" Width="13.5" Height="13.5" Stretch="Uniform" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1" Text="{Binding Title}" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2" Text="{Binding Count}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                            </Grid>
+                                        </RadioButton>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock Text="CATEGORIES" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="9,16,0,5" />
+                            <ItemsControl ItemsSource="{Binding CategoryFilters}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <RadioButton Style="{StaticResource NavRadioStyle}" HorizontalContentAlignment="Stretch" GroupName="SidebarFilter" IsChecked="{Binding IsSelected, Mode=OneWay}" Click="SidebarFilter_Click">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Path Data="{Binding IconKey, Converter={StaticResource IconConverter}}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="13" Height="13" Stretch="Uniform" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1" Text="{Binding Title}" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2" Text="{Binding Count}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                            </Grid>
+                                        </RadioButton>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <DockPanel Margin="9,16,2,5">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource ToolbarIconButtonStyle}" Width="18" Height="18" ToolTip="Manage queues &amp; schedules" Click="Queues_Click">
+                                    <Path Data="{StaticResource IconPlus}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.6" Width="9.5" Height="9.5" Stretch="Uniform" />
+                                </Button>
+                                <TextBlock Text="QUEUES" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <ItemsControl ItemsSource="{Binding QueueFilters}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <RadioButton Style="{StaticResource NavRadioStyle}" HorizontalContentAlignment="Stretch" GroupName="SidebarFilter" IsChecked="{Binding IsSelected, Mode=OneWay}" Click="SidebarFilter_Click">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Path Data="{Binding IconKey, Converter={StaticResource IconConverter}}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="13" Height="13" Stretch="Uniform" Margin="0,0,9,0" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1" Text="{Binding Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Grid.Column="2" Text="{Binding BadgeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                                <TextBlock Grid.Column="3" Text="{Binding Count}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" Margin="4,0,0,0" />
+                                            </Grid>
+                                        </RadioButton>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== ZONE 2: CENTER WORKSPACE ==================== -->
+        <Grid Grid.Column="1" Background="{DynamicResource AppBackgroundBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="54" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Compact Header Bar -->
+            <Border Grid.Row="0" Background="{DynamicResource TopbarBackgroundBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="18,0">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Resume selected" Click="ResumeSelected_Click">
+                            <Path Data="{StaticResource IconPlay}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="12.5" Height="12.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Pause selected" Click="PauseSelected_Click">
+                            <Path Data="{StaticResource IconPause}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="12.5" Height="12.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Pause all" Click="PauseAll_Click">
+                            <Path Data="{StaticResource IconStopAll}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="11.5" Height="11.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Remove selected" Click="RemoveSelected_Click">
+                            <Path Data="{StaticResource IconTrash}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="13" Height="13" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Clear completed" Click="ClearCompleted_Click">
+                            <Path Data="{StaticResource IconClean}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="13" Height="13" Stretch="Uniform" />
+                        </Button>
+
+                        <Rectangle Width="1" Height="18" Fill="{DynamicResource DividerBrush}" Margin="7,0" />
+
+                        <Border Background="{DynamicResource InputBackgroundBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Width="210" Height="30" Margin="0,0,7,0">
+                            <Grid Margin="9,0,6,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Path Data="{StaticResource IconSearch}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="12.5" Height="12.5" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                <TextBox x:Name="SearchBox" Grid.Column="1" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource TextPrimaryBrush}" CaretBrush="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalContentAlignment="Center" Padding="0" />
+                                <Border Grid.Column="2" Background="{DynamicResource CardElevatedBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Padding="4,1" VerticalAlignment="Center">
+                                    <TextBlock Text="Ctrl K" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9" Foreground="{DynamicResource TextMutedBrush}" />
+                                </Border>
+                            </Grid>
+                        </Border>
+
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Toggle compact rows" Click="ToggleDensity_Click">
+                            <Path Data="{StaticResource IconDensityComfortable}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="13.5" Height="13.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Toggle Clipboard Monitor" Click="ToggleClipboard_Click">
+                            <Path Data="{StaticResource IconClipboard}" Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.5" Width="13.5" Height="13.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" ToolTip="Toggle Inspector Drawer" Click="ToggleDetailsPane_Click">
+                            <Path Data="{StaticResource IconSidebarCollapse}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="13.5" Height="13.5" Stretch="Uniform" RenderTransformOrigin="0.5,0.5">
+                                <Path.RenderTransform>
+                                    <ScaleTransform ScaleX="-1" />
+                                </Path.RenderTransform>
+                            </Path>
+                        </Button>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" Visibility="{Binding IsSidebarCollapsed, Converter={StaticResource BoolToVis}}" ToolTip="Show rail" Margin="0,0,8,0" Click="ToggleSidebar_Click">
+                            <Path Data="{StaticResource IconSidebarCollapse}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14" Stretch="Uniform" />
+                        </Button>
+                        <TextBlock Text="{Binding HeaderTitle}" FontFamily="{DynamicResource DisplayFontFamily}" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                        <Border Background="{DynamicResource CardElevatedBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding TotalCount}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                        </Border>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Ratewall-Family 4-Card Live Telemetry Ribbon -->
+            <Grid Grid.Row="1" Margin="16,14,16,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="2.15*" />
+                    <ColumnDefinition Width="10" />
+                    <ColumnDefinition Width="1.25*" />
+                    <ColumnDefinition Width="10" />
+                    <ColumnDefinition Width="0.95*" />
+                    <ColumnDefinition Width="10" />
+                    <ColumnDefinition Width="1.15*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Card 1: Live Aggregate Throughput + Inline Waveform -->
+                <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="14,10" Height="74">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="128" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="THROUGHPUT" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                            <StackPanel Orientation="Horizontal" Margin="0,2,0,1">
+                                <TextBlock Text="{Binding AggregateSpeedNumber}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
+                                <TextBlock Text="{Binding AggregateSpeedUnit}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="4,0,0,3" VerticalAlignment="Bottom" />
+                            </StackPanel>
+                            <TextBlock Text="{Binding PeakSpeedText, StringFormat=Peak {0}}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                        <controls:SpeedGraphControl x:Name="RibbonSparkline" Grid.Column="1" IsCompactSparkline="True" Margin="6,2,0,2" />
+                    </Grid>
+                </Border>
+
+                <!-- Card 2: Queue Activity -->
+                <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="13,10" Height="74">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="ACTIVITY" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,5,0,2" TextTrimming="CharacterEllipsis">
+                            <Run Text="{Binding ActiveCount, Mode=OneWay}" FontFamily="{DynamicResource MonoFontFamily}" />
+                            <Run Text=" active" FontSize="11.5" FontWeight="Normal" Foreground="{DynamicResource TextSecondaryBrush}" />
+                            <Run Text=" · " Foreground="{DynamicResource TextMutedBrush}" />
+                            <Run Text="{Binding QueuedCount, Mode=OneWay}" FontFamily="{DynamicResource MonoFontFamily}" />
+                            <Run Text=" queued" FontSize="11.5" FontWeight="Normal" Foreground="{DynamicResource TextSecondaryBrush}" />
+                        </TextBlock>
+                        <TextBlock Text="{Binding RemainingBytesText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Card 3: Global Speed Cap (clickable to cycle presets) -->
+                <Button Grid.Column="4" Click="CycleSpeedLimit_Click" Background="Transparent" BorderThickness="0" Padding="0" Cursor="Hand" HorizontalContentAlignment="Stretch" ToolTip="Click to cycle global speed limit">
+                    <Border Style="{StaticResource CardStyle}" Padding="13,10" Height="74">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Left">
+                            <TextBlock Text="SPEED CAP" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock Text="{Binding GlobalLimitLabel}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,5,0,2" />
+                            <TextBlock Text="Click to cycle" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                    </Border>
+                </Button>
+
+                <!-- Card 4: Storage & Queue Status -->
+                <Border Grid.Column="6" Style="{StaticResource CardStyle}" Padding="13,10" Height="74">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="STORAGE" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="{Binding FreeDiskSpaceText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,5,0,2" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding ActiveQueueSummary}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Non-intrusive Update & Clipboard Banners -->
+            <StackPanel Grid.Row="2">
+                <Border Visibility="{Binding ShowUpdateBanner, Converter={StaticResource BoolToVis}}"
+                        Background="{DynamicResource SuccessSoftBrush}"
+                        BorderBrush="{DynamicResource SuccessBrush}"
+                        BorderThickness="1"
+                        CornerRadius="9"
+                        Margin="16,0,16,8"
+                        Padding="12,8">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="{Binding UpdateInstallButtonText}" Style="{StaticResource PrimaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Margin="0,0,6,0" IsEnabled="{Binding CanInstallUpdate}" Click="InstallUpdate_Click" />
+                            <Button Content="Release Notes" Style="{StaticResource SecondaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Margin="0,0,6,0" Click="OpenReleaseNotes_Click" />
+                            <Button Content="Dismiss" Style="{StaticResource SecondaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Click="DismissUpdateBanner_Click" />
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="{Binding UpdateBannerTitle}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}" />
+                            <TextBlock Text="{Binding UpdateBannerSubtitle}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <Border Visibility="{Binding HasPendingClipboardUrl, Converter={StaticResource BoolToVis}}"
+                        Background="{DynamicResource InfoSoftBrush}"
+                        BorderBrush="{DynamicResource InfoBrush}"
+                        BorderThickness="1"
+                        CornerRadius="9"
+                        Margin="16,0,16,8"
+                        Padding="12,7">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="Download" Style="{StaticResource PrimaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Margin="0,0,6,0" Click="ClipboardDownload_Click" />
+                            <Button Content="Options" Style="{StaticResource SecondaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Margin="0,0,6,0" Click="ClipboardOpenDialog_Click" />
+                            <Button Content="Dismiss" Style="{StaticResource SecondaryButtonStyle}" Height="26" Padding="10,2" FontSize="11.5" Click="ClipboardDismiss_Click" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="Clipboard link:" FontWeight="SemiBold" Foreground="{DynamicResource InfoBrush}" Margin="0,0,8,0" />
+                            <TextBlock Text="{Binding PendingClipboardUrlText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" MaxWidth="440" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- Spacious Card-Row Download List -->
+            <Grid Grid.Row="3" Margin="14,2,14,12">
+                <DataGrid x:Name="DownloadsGrid"
+                          Style="{StaticResource DarkDataGridStyle}"
+                          ItemsSource="{Binding DownloadsView}"
+                          SelectedItem="{Binding SelectedDownload, Mode=TwoWay}"
+                          RowHeight="{Binding RowHeight}"
+                          MouseDoubleClick="DownloadsGrid_MouseDoubleClick">
+                    <DataGrid.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Open Floating Details" Click="CtxShowProgress_Click" />
+                            <MenuItem Header="Resume" Click="ResumeSelected_Click" />
+                            <MenuItem Header="Pause" Click="PauseSelected_Click" />
+                            <Separator />
+                            <MenuItem Header="Open File" Click="CtxOpenFile_Click" />
+                            <MenuItem Header="Show in Folder" Click="CtxOpenFolder_Click" />
+                            <MenuItem Header="Copy Link" Click="CtxCopyUrl_Click" />
+                            <Separator />
+                            <MenuItem Header="Remove from List" Click="RemoveSelected_Click" />
+                            <MenuItem Header="Remove &amp; Delete Files" Click="CtxRemoveDelete_Click" />
+                        </ContextMenu>
+                    </DataGrid.ContextMenu>
+
+                    <DataGrid.Columns>
+                        <!-- File + Host + Explicit Proxy Pill -->
+                        <DataGridTemplateColumn Header="File" Width="2.5*" MinWidth="240" SortMemberPath="FileName">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Width="34" Height="34" CornerRadius="9" Background="{Binding CategorySoftBrush}" Margin="0,0,11,0" VerticalAlignment="Center">
+                                            <Path Data="{Binding CategoryIconKey, Converter={StaticResource IconConverter}}" Stroke="{Binding CategoryTintBrush}" StrokeThickness="1.5" Width="15" Height="15" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding FileName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                            <Grid Margin="0,2,0,0" Visibility="{Binding DataContext.IsCompactRows, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource InvBoolToVis}}">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{Binding MetaLineText}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                <Border Grid.Column="1"
+                                                        Visibility="{Binding HasExplicitProxy, Converter={StaticResource BoolToVis}}"
+                                                        Background="{DynamicResource AccentSoftBrush}"
+                                                        BorderBrush="{DynamicResource AccentBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="5,0"
+                                                        Margin="6,0,0,0"
+                                                        VerticalAlignment="Center"
+                                                        ToolTip="{Binding ProxyTooltip}">
+                                                    <TextBlock Text="{Binding ProxyBadgeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
+                                                </Border>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- Progress -->
+                        <DataGridTemplateColumn Header="Progress" Width="196" SortMemberPath="ProgressPercent">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <DockPanel Margin="0,0,0,5">
+                                            <TextBlock Text="{Binding ProgressText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding ProgressSummaryText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" />
+                                        </DockPanel>
+                                        <Grid Height="4.5">
+                                            <Border Background="{DynamicResource TrackBrush}" CornerRadius="2.5" />
+                                            <ProgressBar x:Name="PBar" Height="4.5" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" Background="Transparent" Foreground="{DynamicResource AccentTextBrush}" BorderThickness="0" />
+                                        </Grid>
+                                    </StackPanel>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding Status}" Value="Completed">
+                                            <Setter TargetName="PBar" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Paused">
+                                            <Setter TargetName="PBar" Property="Foreground" Value="{DynamicResource WarningBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Failed">
+                                            <Setter TargetName="PBar" Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- Stacked Speed / ETA or Date -->
+                        <DataGridTemplateColumn Header="Speed / ETA" Width="106" SortMemberPath="SpeedBytesPerSecond">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding SpeedOrDashText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                        <TextBlock Text="{Binding EtaOrAddedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- Status Pill -->
+                        <DataGridTemplateColumn Header="Status" Width="128" SortMemberPath="StatusText">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border x:Name="StPill" Background="{DynamicResource CardElevatedBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Padding="8,3" HorizontalAlignment="Left" ToolTip="{Binding ErrorMessage}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Path x:Name="StIcon" Data="{Binding StatusIconKey, Converter={StaticResource IconConverter}}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="11.5" Height="11.5" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="StText" Text="{Binding StatusText}" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" MaxWidth="92" />
+                                        </StackPanel>
+                                    </Border>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding Status}" Value="Downloading">
+                                            <Setter TargetName="StPill" Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                                            <Setter TargetName="StPill" Property="BorderBrush" Value="{DynamicResource AccentBorderBrush}" />
+                                            <Setter TargetName="StIcon" Property="Stroke" Value="{DynamicResource AccentTextBrush}" />
+                                            <Setter TargetName="StText" Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Completed">
+                                            <Setter TargetName="StPill" Property="Background" Value="{DynamicResource SuccessSoftBrush}" />
+                                            <Setter TargetName="StPill" Property="BorderBrush" Value="{DynamicResource SuccessBrush}" />
+                                            <Setter TargetName="StIcon" Property="Stroke" Value="{DynamicResource SuccessBrush}" />
+                                            <Setter TargetName="StText" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Paused">
+                                            <Setter TargetName="StPill" Property="Background" Value="{DynamicResource WarningSoftBrush}" />
+                                            <Setter TargetName="StPill" Property="BorderBrush" Value="{DynamicResource WarningBrush}" />
+                                            <Setter TargetName="StIcon" Property="Stroke" Value="{DynamicResource WarningBrush}" />
+                                            <Setter TargetName="StText" Property="Foreground" Value="{DynamicResource WarningBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Failed">
+                                            <Setter TargetName="StPill" Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+                                            <Setter TargetName="StPill" Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+                                            <Setter TargetName="StIcon" Property="Stroke" Value="{DynamicResource DangerBrush}" />
+                                            <Setter TargetName="StText" Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- Actions -->
+                        <DataGridTemplateColumn Header="" Width="66">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Style="{StaticResource RowButtonStyle}" ToolTip="Pause / Resume" Click="RowPauseResume_Click">
+                                            <Path x:Name="RowActIcon" Data="{StaticResource IconPlay}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform" />
+                                        </Button>
+                                        <Button Style="{StaticResource RowButtonStyle}" ToolTip="Show in folder" Click="RowOpenFolder_Click">
+                                            <Path Data="{StaticResource IconFolder}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="11.5" Height="11.5" Stretch="Uniform" />
+                                        </Button>
+                                    </StackPanel>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding CanPause}" Value="True">
+                                            <Setter TargetName="RowActIcon" Property="Data" Value="{StaticResource IconPause}" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <!-- Empty State -->
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="{Binding HasDownloads, Converter={StaticResource InvBoolToVis}}" IsHitTestVisible="False">
+                    <Image Source="pack://application:,,,/Assets/Flowpull.png" Width="56" Height="56" Opacity="0.72" Margin="0,0,0,12" />
+                    <TextBlock Text="Ready to accelerate" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" HorizontalAlignment="Center" />
+                    <TextBlock Text="Click New Download or copy a direct URL to start." FontSize="12.5" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Center" Margin="0,4,0,0" />
+                </StackPanel>
+            </Grid>
+        </Grid>
+
+        <!-- ==================== ZONE 3: RIGHT-SIDE INSPECTOR DRAWER ==================== -->
+        <Border Grid.Column="2"
+                Width="336"
+                Visibility="{Binding ShowDetailsPane, Converter={StaticResource BoolToVis}}"
+                Background="{DynamicResource SidebarBackgroundBrush}"
+                BorderBrush="{DynamicResource DividerBrush}"
+                BorderThickness="1,0,0,0">
+            <Grid DataContext="{Binding SelectedDownload}" Margin="16,14,16,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Drawer Header -->
+                <DockPanel Grid.Row="0" Margin="0,0,0,12">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="26" Height="26" ToolTip="Pop out floating details window" Click="OpenSelectedDetailsWindow_Click">
+                            <Path Data="{StaticResource IconExternal}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="12.5" Height="12.5" Stretch="Uniform" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButtonStyle}" Width="26" Height="26" ToolTip="Close inspector" Click="ToggleDetailsPane_Click">
+                            <Path Data="{StaticResource IconChevronDown}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="12" Height="12" Stretch="Uniform" RenderTransformOrigin="0.5,0.5">
+                                <Path.RenderTransform>
+                                    <RotateTransform Angle="-90" />
+                                </Path.RenderTransform>
+                            </Path>
+                        </Button>
+                    </StackPanel>
+
+                    <StackPanel Margin="0,0,8,0">
+                        <TextBlock Text="INSPECTOR" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="{Binding FileName}" FontFamily="{DynamicResource DisplayFontFamily}" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" />
+                        <TextBlock Text="{Binding HostName}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" />
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Scrollable Inspector Cards -->
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <!-- Hero Progress Card -->
+                        <Border Style="{StaticResource CardStyle}" Padding="13" Margin="0,0,0,10">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Border DockPanel.Dock="Right" Background="{DynamicResource AccentSoftBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1" CornerRadius="5" Padding="6,2" VerticalAlignment="Top">
+                                        <TextBlock Text="{Binding ConnectionsBadgeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
+                                    </Border>
+                                    <TextBlock Text="{Binding ProgressText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="26" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </DockPanel>
+                                <TextBlock Text="{Binding ProgressSummaryText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
+                                <Grid Height="5" Margin="0,0,0,11">
+                                    <Border Background="{DynamicResource TrackBrush}" CornerRadius="2.5" />
+                                    <ProgressBar Height="5" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" Background="Transparent" Foreground="{DynamicResource AccentTextBrush}" BorderThickness="0" />
+                                </Grid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Style="{StaticResource PrimaryButtonStyle}" Height="30" FontSize="12" Click="RowPauseResume_Click">
+                                        <TextBlock Text="Pause / Resume" />
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Height="30" FontSize="12" Content="Show Folder" Click="RowOpenFolder_Click" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Live 60s Speed Card -->
+                        <Border Style="{StaticResource CardStyle}" Padding="13,10" Margin="0,0,0,10">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding SpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" HorizontalAlignment="Right" />
+                                    <TextBlock Text="SPEED (60s)" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <controls:SpeedGraphControl Samples="{Binding SpeedHistory}" PeakBps="{Binding PeakSpeedBps}" Height="72" Margin="0,0,0,8" />
+                                <UniformGrid Columns="3">
+                                    <StackPanel>
+                                        <TextBlock Text="AVG" FontSize="9" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Text="{Binding AverageSpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <TextBlock Text="PEAK" FontSize="9" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Text="{Binding PeakSpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <StackPanel HorizontalAlignment="Right">
+                                        <TextBlock Text="ETA" FontSize="9" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Text="{Binding EtaText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Sapphire-Ice Segment Map & Vertical Worker List -->
+                        <Border Style="{StaticResource CardStyle}" Padding="13,10" Margin="0,0,0,10">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding SegmentCountText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" />
+                                    <TextBlock Text="SEGMENT MAP" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <controls:SegmentBarControl Height="8" Segments="{Binding Segments}" TotalBytes="{Binding TotalBytes}" DownloadedBytes="{Binding DownloadedBytes}" Margin="0,0,0,10" />
+                                <ItemsControl ItemsSource="{Binding SegmentRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Margin="0,3">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="20" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding IndexLabel}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                                                    <Grid Height="5" Margin="0,0,0,2">
+                                                        <Border Background="{DynamicResource TrackBrush}" CornerRadius="2.5" />
+                                                        <ProgressBar Height="5" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" Background="Transparent" Foreground="{Binding BarBrush}" BorderThickness="0" />
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding RangeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                                </StackPanel>
+                                                <TextBlock Grid.Column="2" Text="{Binding StateText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" FontWeight="Medium" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Top" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Transfer Details Card -->
+                        <Border Style="{StaticResource CardStyle}" Padding="13,10">
+                            <StackPanel>
+                                <TextBlock Text="TRANSFER INFO" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
+                                <DockPanel Margin="0,0,0,5">
+                                    <TextBlock Text="Proxy" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Width="68" />
+                                    <TextBlock Text="{Binding ProxyTooltip}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,5">
+                                    <TextBlock Text="Queue" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Width="68" />
+                                    <TextBlock Text="{Binding QueueName}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,5">
+                                    <TextBlock Text="Resume" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Width="68" />
+                                    <TextBlock Text="{Binding SupportsRangeText}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,5">
+                                    <TextBlock Text="Rate Limit" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Width="68" />
+                                    <TextBlock Text="{Binding RateLimitText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </DockPanel>
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource RowButtonStyle}" Width="22" Height="22" ToolTip="Copy URL" Click="CtxCopyUrl_Click">
+                                        <Path Data="{StaticResource IconCopy}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform" />
+                                    </Button>
+                                    <TextBlock Text="Saved to" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Width="68" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding DestinationPath}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

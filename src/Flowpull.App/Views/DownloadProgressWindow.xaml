@@ -1,0 +1,187 @@
+<Window x:Class="Flowpull.App.Views.DownloadProgressWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Flowpull.App.Controls"
+        xmlns:services="clr-namespace:Flowpull.App.Services"
+        Title="Download Details"
+        Width="720"
+        Height="490"
+        MinWidth="580"
+        MinHeight="300"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{DynamicResource UiFontFamily}">
+    <Window.Resources>
+        <services:ResourceKeyToGeometryConverter x:Key="IconConverter" />
+    </Window.Resources>
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header: File Icon + Name + URL + Status/Resumable/Proxy pills -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,16">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource AccentSoftBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" Margin="0,0,6,0" ToolTip="{Binding ProxyTooltip}">
+                    <TextBlock Text="{Binding ProxyBadgeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
+                </Border>
+                <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource SuccessSoftBrush}" BorderBrush="{DynamicResource SuccessBrush}" Margin="0,0,6,0">
+                    <TextBlock Text="{Binding SupportsRangeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}" />
+                </Border>
+                <Border Style="{StaticResource BadgeBorderStyle}" Background="{DynamicResource WarningSoftBrush}" BorderBrush="{DynamicResource WarningBrush}">
+                    <TextBlock Text="{Binding StatusText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource WarningBrush}" />
+                </Border>
+            </StackPanel>
+
+            <Grid Margin="0,0,14,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Border Width="40" Height="40" CornerRadius="10" Background="{Binding CategorySoftBrush}" Margin="0,0,12,0" VerticalAlignment="Center">
+                    <Path Data="{Binding CategoryIconKey, Converter={StaticResource IconConverter}}"
+                          Stroke="{Binding CategoryTintBrush}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform"
+                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding FileName}" FontFamily="{DynamicResource DisplayFontFamily}" FontSize="15.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <DockPanel Margin="0,2,0,0">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource RowButtonStyle}" Width="20" Height="20" ToolTip="Copy URL" Click="CopyUrl_Click" Margin="6,0,0,0">
+                            <Path Data="{StaticResource IconCopy}" Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5" Width="10.5" Height="10.5" Stretch="Uniform" />
+                        </Button>
+                        <TextBlock Text="{Binding Url}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    </DockPanel>
+                </StackPanel>
+            </Grid>
+        </DockPanel>
+
+        <!-- Hero Percentage + Speed / ETA / Connections -->
+        <DockPanel Grid.Row="1" Margin="0,0,0,10">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom">
+                <StackPanel Margin="0,0,22,0">
+                    <TextBlock Text="Speed" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="{Binding SpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,1,0,0" />
+                </StackPanel>
+                <StackPanel Margin="0,0,22,0">
+                    <TextBlock Text="Time left" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="{Binding EtaText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,1,0,0" />
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="Connections" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="{Binding ConnectionsText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,1,0,0" />
+                </StackPanel>
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
+                <TextBlock Text="{Binding ProgressText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                <TextBlock Text="{Binding ProgressSummaryText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="12.5" Foreground="{DynamicResource TextMutedBrush}" Margin="12,0,0,6" VerticalAlignment="Bottom" />
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Overall Progress Bar + 8-Stop Spectrum File Map -->
+        <StackPanel Grid.Row="2" Margin="0,0,0,16">
+            <Grid Height="5" Margin="0,0,0,10">
+                <Border Background="{DynamicResource TrackBrush}" CornerRadius="2.5" />
+                <ProgressBar Height="5" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" Background="Transparent" Foreground="{DynamicResource AccentTextBrush}" BorderThickness="0" />
+            </Grid>
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Left" Text="File map" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                <TextBlock DockPanel.Dock="Right" Text="{Binding SegmentCountText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="10,0,0,0" />
+                <controls:SegmentBarControl Height="7"
+                                            Segments="{Binding Segments}"
+                                            TotalBytes="{Binding TotalBytes}"
+                                            DownloadedBytes="{Binding DownloadedBytes}" />
+            </DockPanel>
+        </StackPanel>
+
+        <!-- Split Lower Panel: Connections List + Speed 60s Graph -->
+        <Grid x:Name="DetailsGrid" Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.15*" />
+                <ColumnDefinition Width="18" />
+                <ColumnDefinition Width="1*" />
+            </Grid.ColumnDefinitions>
+
+            <DockPanel Grid.Column="0">
+                <TextBlock DockPanel.Dock="Top" Text="Connections" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,8" />
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding SegmentRows}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="22" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="144" />
+                                        <ColumnDefinition Width="38" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding IndexLabel}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                    <Grid Grid.Column="1" Height="6" Margin="0,0,10,0" VerticalAlignment="Center">
+                                        <Border Background="{DynamicResource TrackBrush}" CornerRadius="3" />
+                                        <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" Background="Transparent" Foreground="{Binding BarBrush}" BorderThickness="0" />
+                                    </Grid>
+                                    <TextBlock Grid.Column="2" Text="{Binding RangeText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="3" Text="{Binding StateText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </DockPanel>
+
+            <DockPanel Grid.Column="2">
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <TextBlock DockPanel.Dock="Right" Text="last 60 s" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="Speed" FontSize="12" FontWeight="SemiBold" />
+                </DockPanel>
+                <UniformGrid DockPanel.Dock="Bottom" Columns="3" Margin="0,10,0,0">
+                    <Border Background="{DynamicResource CardBackgroundBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="7" Padding="8,6" Margin="0,0,5,0">
+                        <StackPanel>
+                            <TextBlock Text="Now" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock Text="{Binding SpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" Margin="0,1,0,0" />
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource CardBackgroundBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="7" Padding="8,6" Margin="0,0,5,0">
+                        <StackPanel>
+                            <TextBlock Text="Average" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock Text="{Binding AverageSpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" Margin="0,1,0,0" />
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource CardBackgroundBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="7" Padding="8,6">
+                        <StackPanel>
+                            <TextBlock Text="Peak" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock Text="{Binding PeakSpeedText}" FontFamily="{DynamicResource MonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" Margin="0,1,0,0" />
+                        </StackPanel>
+                    </Border>
+                </UniformGrid>
+                <controls:SpeedGraphControl Samples="{Binding SpeedHistory}" PeakBps="{Binding PeakSpeedBps}" />
+            </DockPanel>
+        </Grid>
+
+        <!-- Warning / Notice -->
+        <TextBlock Grid.Row="4" x:Name="NoticeText" FontSize="11.5" Foreground="{DynamicResource WarningBrush}" Margin="0,8,0,0" TextWrapping="Wrap" />
+
+        <!-- Footer Controls -->
+        <Border Grid.Row="5" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,12,0,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="ToggleDetailsBtn" Content="Fewer details" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,12,0" Click="ToggleDetails_Click" />
+                    <CheckBox x:Name="CloseOnCompleteCheck" Style="{StaticResource DarkCheckBoxStyle}" Content="Close when complete" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="OpenFileButton" Content="Open File" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" Visibility="Collapsed" Click="OpenFile_Click" />
+                    <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="Cancel_Click" />
+                    <Button x:Name="OpenFolderButton" Content="Folder" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="OpenFolder_Click" />
+                    <Button x:Name="PauseResumeButton" Content="Pause" Style="{StaticResource PrimaryButtonStyle}" Click="PauseResume_Click" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

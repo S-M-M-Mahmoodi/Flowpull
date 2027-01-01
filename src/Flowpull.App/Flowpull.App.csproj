@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\Flowpull.ico</ApplicationIcon>
+    <AssemblyName>Flowpull</AssemblyName>
+    <RootNamespace>Flowpull.App</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\Flowpull.ico" />
+    <Resource Include="Assets\Flowpull.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Flowpull.Core\Flowpull.Core.csproj" />
+    <ProjectReference Include="..\Flowpull.Engine\Flowpull.Engine.csproj" />
+  </ItemGroup>
+</Project>

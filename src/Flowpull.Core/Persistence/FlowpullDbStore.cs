@@ -1,0 +1,955 @@
+using System.Text.Json;
+using Flowpull.Core.Models;
+using Flowpull.Engine.Models;
+using Microsoft.Data.Sqlite;
+
+namespace Flowpull.Core.Persistence;
+
+/// <summary>
+/// Crash-safe SQLite WAL persistence layer for jobs, exact segment checkpoints,
+/// queues, categories, proxy rules, and settings.
+/// </summary>
+public sealed class FlowpullDbStore : IAsyncDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly string _databasePath;
+    private readonly string _defaultDownloadDirectory;
+    private readonly string _connectionString;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+
+    public FlowpullDbStore(string databasePath, string? defaultDownloadDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
+        _databasePath = Path.GetFullPath(databasePath);
+        _defaultDownloadDirectory = string.IsNullOrWhiteSpace(defaultDownloadDirectory)
+            ? AppSettings.GetSystemDownloadsPath()
+            : Path.GetFullPath(defaultDownloadDirectory);
+
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = _databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = true
+        }.ToString();
+    }
+
+    public string DatabasePath => _databasePath;
+
+    public async Task InitializeAsync(CancellationToken cancellationToken = default)
+    {
+        string? dir = Path.GetDirectoryName(_databasePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA journal_mode = WAL;", cancellationToken).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA synchronous = NORMAL;", cancellationToken).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON;", cancellationToken).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA busy_timeout = 5000;", cancellationToken).ConfigureAwait(false);
+
+            const string schemaSql = """
+                CREATE TABLE IF NOT EXISTS queues (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    max_concurrent INTEGER NOT NULL,
+                    is_default INTEGER NOT NULL,
+                    schedule_enabled INTEGER NOT NULL,
+                    schedule_start_time TEXT NULL,
+                    schedule_stop_time TEXT NULL,
+                    schedule_days_mask INTEGER NOT NULL,
+                    stop_action INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS categories (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    save_directory TEXT NULL,
+                    extensions_json TEXT NOT NULL,
+                    is_default INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS proxy_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    is_enabled INTEGER NOT NULL,
+                    proxy_mode INTEGER NOT NULL,
+                    proxy_host TEXT NULL,
+                    proxy_port INTEGER NOT NULL,
+                    proxy_username TEXT NULL,
+                    proxy_password TEXT NULL,
+                    created_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS downloads (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    final_url TEXT NULL,
+                    destination_path TEXT NOT NULL,
+                    temp_file_path TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    queue_id TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    total_bytes INTEGER NULL,
+                    downloaded_bytes INTEGER NOT NULL,
+                    supports_range INTEGER NOT NULL,
+                    etag TEXT NULL,
+                    last_modified TEXT NULL,
+                    content_type TEXT NULL,
+                    headers_json TEXT NOT NULL,
+                    proxy_mode INTEGER NOT NULL,
+                    proxy_host TEXT NULL,
+                    proxy_port INTEGER NOT NULL,
+                    proxy_username TEXT NULL,
+                    proxy_password TEXT NULL,
+                    is_proxy_overridden INTEGER NOT NULL,
+                    max_connections INTEGER NOT NULL,
+                    rate_limit_bps INTEGER NOT NULL,
+                    error_code TEXT NULL,
+                    error_message TEXT NULL,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL,
+                    completed_utc TEXT NULL,
+                    sort_order INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_downloads_queue_status
+                    ON downloads(queue_id, status, sort_order);
+
+                CREATE TABLE IF NOT EXISTS download_segments (
+                    download_id TEXT NOT NULL,
+                    segment_id INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    position_offset INTEGER NOT NULL,
+                    end_offset INTEGER NOT NULL,
+                    state INTEGER NOT NULL,
+                    PRIMARY KEY (download_id, segment_id),
+                    FOREIGN KEY (download_id) REFERENCES downloads(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """;
+
+            await ExecuteNonQueryAsync(conn, schemaSql, cancellationToken).ConfigureAwait(false);
+            await SeedDefaultsIfEmptyAsync(conn, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<string> GetJournalModeAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode;";
+        object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result?.ToString()?.ToLowerInvariant() ?? string.Empty;
+    }
+
+    // ==================== Downloads ====================
+
+    public async Task InsertDownloadAsync(DownloadJob job, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO downloads (
+                    id, url, final_url, destination_path, temp_file_path, file_name,
+                    category_id, queue_id, status, total_bytes, downloaded_bytes, supports_range,
+                    etag, last_modified, content_type, headers_json,
+                    proxy_mode, proxy_host, proxy_port, proxy_username, proxy_password, is_proxy_overridden,
+                    max_connections, rate_limit_bps, error_code, error_message,
+                    created_utc, updated_utc, completed_utc, sort_order
+                ) VALUES (
+                    $id, $url, $final_url, $destination_path, $temp_file_path, $file_name,
+                    $category_id, $queue_id, $status, $total_bytes, $downloaded_bytes, $supports_range,
+                    $etag, $last_modified, $content_type, $headers_json,
+                    $proxy_mode, $proxy_host, $proxy_port, $proxy_username, $proxy_password, $is_proxy_overridden,
+                    $max_connections, $rate_limit_bps, $error_code, $error_message,
+                    $created_utc, $updated_utc, $completed_utc, $sort_order
+                );
+                """;
+            BindDownloadParameters(cmd, job);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task UpdateDownloadAsync(DownloadJob job, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE downloads SET
+                    url = $url,
+                    final_url = $final_url,
+                    destination_path = $destination_path,
+                    temp_file_path = $temp_file_path,
+                    file_name = $file_name,
+                    category_id = $category_id,
+                    queue_id = $queue_id,
+                    status = $status,
+                    total_bytes = $total_bytes,
+                    downloaded_bytes = $downloaded_bytes,
+                    supports_range = $supports_range,
+                    etag = $etag,
+                    last_modified = $last_modified,
+                    content_type = $content_type,
+                    headers_json = $headers_json,
+                    proxy_mode = $proxy_mode,
+                    proxy_host = $proxy_host,
+                    proxy_port = $proxy_port,
+                    proxy_username = $proxy_username,
+                    proxy_password = $proxy_password,
+                    is_proxy_overridden = $is_proxy_overridden,
+                    max_connections = $max_connections,
+                    rate_limit_bps = $rate_limit_bps,
+                    error_code = $error_code,
+                    error_message = $error_message,
+                    created_utc = $created_utc,
+                    updated_utc = $updated_utc,
+                    completed_utc = $completed_utc,
+                    sort_order = $sort_order
+                WHERE id = $id;
+                """;
+            BindDownloadParameters(cmd, job);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task UpdateDownloadProgressAsync(
+        Guid downloadId,
+        long downloadedBytes,
+        long? totalBytes,
+        DownloadStatus? status = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            if (status.HasValue)
+            {
+                cmd.CommandText = """
+                    UPDATE downloads
+                    SET downloaded_bytes = $downloaded, total_bytes = COALESCE($total, total_bytes), status = $status, updated_utc = $updated
+                    WHERE id = $id;
+                    """;
+                cmd.Parameters.AddWithValue("$status", (int)status.Value);
+            }
+            else
+            {
+                cmd.CommandText = """
+                    UPDATE downloads
+                    SET downloaded_bytes = $downloaded, total_bytes = COALESCE($total, total_bytes), updated_utc = $updated
+                    WHERE id = $id;
+                    """;
+            }
+
+            cmd.Parameters.AddWithValue("$id", downloadId.ToString("D"));
+            cmd.Parameters.AddWithValue("$downloaded", downloadedBytes);
+            cmd.Parameters.AddWithValue("$total", totalBytes.HasValue ? totalBytes.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToString("O"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<DownloadJob?> GetDownloadAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM downloads WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadDownloadJob(reader) : null;
+    }
+
+    public async Task<IReadOnlyList<DownloadJob>> GetAllDownloadsAsync(CancellationToken cancellationToken = default)
+    {
+        var list = new List<DownloadJob>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM downloads ORDER BY sort_order ASC, created_utc ASC;";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            list.Add(ReadDownloadJob(reader));
+        }
+
+        return list;
+    }
+
+    public async Task DeleteDownloadAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON;", cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM downloads WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Segments ====================
+
+    public async Task SaveSegmentsAsync(
+        Guid downloadId,
+        IReadOnlyList<SegmentCheckpoint> segments,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            await using (var deleteCmd = conn.CreateCommand())
+            {
+                deleteCmd.Transaction = tx;
+                deleteCmd.CommandText = "DELETE FROM download_segments WHERE download_id = $id;";
+                deleteCmd.Parameters.AddWithValue("$id", downloadId.ToString("D"));
+                await deleteCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (segments.Count > 0)
+            {
+                await using var insertCmd = conn.CreateCommand();
+                insertCmd.Transaction = tx;
+                insertCmd.CommandText = """
+                    INSERT INTO download_segments (download_id, segment_id, start_offset, position_offset, end_offset, state)
+                    VALUES ($did, $sid, $start, $pos, $end, $state);
+                    """;
+                var pDid = insertCmd.Parameters.Add("$did", SqliteType.Text);
+                var pSid = insertCmd.Parameters.Add("$sid", SqliteType.Integer);
+                var pStart = insertCmd.Parameters.Add("$start", SqliteType.Integer);
+                var pPos = insertCmd.Parameters.Add("$pos", SqliteType.Integer);
+                var pEnd = insertCmd.Parameters.Add("$end", SqliteType.Integer);
+                var pState = insertCmd.Parameters.Add("$state", SqliteType.Integer);
+                pDid.Value = downloadId.ToString("D");
+
+                foreach (var seg in segments)
+                {
+                    pSid.Value = seg.Id;
+                    pStart.Value = seg.Start;
+                    pPos.Value = seg.Position;
+                    pEnd.Value = seg.End;
+                    pState.Value = (int)seg.State;
+                    await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<SegmentCheckpoint>> GetSegmentsAsync(
+        Guid downloadId,
+        CancellationToken cancellationToken = default)
+    {
+        var list = new List<SegmentCheckpoint>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT segment_id, start_offset, position_offset, end_offset, state
+            FROM download_segments
+            WHERE download_id = $id
+            ORDER BY start_offset ASC;
+            """;
+        cmd.Parameters.AddWithValue("$id", downloadId.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            list.Add(new SegmentCheckpoint(
+                reader.GetInt32(0),
+                reader.GetInt64(1),
+                reader.GetInt64(2),
+                reader.GetInt64(3),
+                (SegmentState)reader.GetInt32(4)));
+        }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<Guid>> RecoverInterruptedDownloadsAsync(
+        bool requeueInterrupted,
+        CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var recovered = new List<Guid>();
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            await using (var selectCmd = conn.CreateCommand())
+            {
+                selectCmd.Transaction = tx;
+                selectCmd.CommandText = "SELECT id FROM downloads WHERE status IN ($probing, $downloading);";
+                selectCmd.Parameters.AddWithValue("$probing", (int)DownloadStatus.Probing);
+                selectCmd.Parameters.AddWithValue("$downloading", (int)DownloadStatus.Downloading);
+                await using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    recovered.Add(Guid.Parse(reader.GetString(0)));
+                }
+            }
+
+            if (recovered.Count > 0)
+            {
+                int targetStatus = (int)(requeueInterrupted ? DownloadStatus.Queued : DownloadStatus.Paused);
+                await using (var updateJobs = conn.CreateCommand())
+                {
+                    updateJobs.Transaction = tx;
+                    updateJobs.CommandText = """
+                        UPDATE downloads
+                        SET status = $target, updated_utc = $updated
+                        WHERE status IN ($probing, $downloading);
+                        """;
+                    updateJobs.Parameters.AddWithValue("$target", targetStatus);
+                    updateJobs.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToString("O"));
+                    updateJobs.Parameters.AddWithValue("$probing", (int)DownloadStatus.Probing);
+                    updateJobs.Parameters.AddWithValue("$downloading", (int)DownloadStatus.Downloading);
+                    await updateJobs.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var updateSegs = conn.CreateCommand())
+                {
+                    updateSegs.Transaction = tx;
+                    updateSegs.CommandText = """
+                        UPDATE download_segments
+                        SET state = $pending
+                        WHERE state = $active;
+                        """;
+                    updateSegs.Parameters.AddWithValue("$pending", (int)SegmentState.Pending);
+                    updateSegs.Parameters.AddWithValue("$active", (int)SegmentState.Active);
+                    await updateSegs.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return recovered;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Queues ====================
+
+    public async Task<IReadOnlyList<DownloadQueue>> GetAllQueuesAsync(CancellationToken cancellationToken = default)
+    {
+        var list = new List<DownloadQueue>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM queues ORDER BY is_default DESC, name ASC;";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            list.Add(ReadQueue(reader));
+        }
+
+        return list;
+    }
+
+    public async Task<DownloadQueue?> GetQueueAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM queues WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadQueue(reader) : null;
+    }
+
+    public async Task UpsertQueueAsync(DownloadQueue queue, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(queue);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO queues (
+                    id, name, max_concurrent, is_default, schedule_enabled,
+                    schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action
+                ) VALUES (
+                    $id, $name, $max_concurrent, $is_default, $schedule_enabled,
+                    $start_time, $stop_time, $days_mask, $stop_action
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    max_concurrent = excluded.max_concurrent,
+                    is_default = excluded.is_default,
+                    schedule_enabled = excluded.schedule_enabled,
+                    schedule_start_time = excluded.schedule_start_time,
+                    schedule_stop_time = excluded.schedule_stop_time,
+                    schedule_days_mask = excluded.schedule_days_mask,
+                    stop_action = excluded.stop_action;
+                """;
+            cmd.Parameters.AddWithValue("$id", queue.Id.ToString("D"));
+            cmd.Parameters.AddWithValue("$name", queue.Name);
+            cmd.Parameters.AddWithValue("$max_concurrent", queue.EffectiveMaxConcurrentDownloads);
+            cmd.Parameters.AddWithValue("$is_default", queue.IsDefault ? 1 : 0);
+            cmd.Parameters.AddWithValue("$schedule_enabled", queue.ScheduleEnabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("$start_time", queue.ScheduleStartTime.HasValue ? queue.ScheduleStartTime.Value.ToString("HH:mm:ss") : DBNull.Value);
+            cmd.Parameters.AddWithValue("$stop_time", queue.ScheduleStopTime.HasValue ? queue.ScheduleStopTime.Value.ToString("HH:mm:ss") : DBNull.Value);
+            cmd.Parameters.AddWithValue("$days_mask", queue.ScheduleDaysMask);
+            cmd.Parameters.AddWithValue("$stop_action", (int)queue.StopAction);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task DeleteQueueAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM queues WHERE id = $id AND is_default = 0;";
+            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Categories ====================
+
+    public async Task<IReadOnlyList<DownloadCategory>> GetAllCategoriesAsync(CancellationToken cancellationToken = default)
+    {
+        var list = new List<DownloadCategory>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM categories ORDER BY is_default DESC, name ASC;";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            string extJson = reader.GetString(3);
+            var exts = JsonSerializer.Deserialize<List<string>>(extJson, JsonOptions) ?? [];
+            list.Add(new DownloadCategory(
+                Guid.Parse(reader.GetString(0)),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                exts,
+                reader.GetInt32(4) != 0));
+        }
+
+        return list;
+    }
+
+    public async Task UpsertCategoryAsync(DownloadCategory category, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(category);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO categories (id, name, save_directory, extensions_json, is_default)
+                VALUES ($id, $name, $save_dir, $exts, $is_default)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    save_directory = excluded.save_directory,
+                    extensions_json = excluded.extensions_json,
+                    is_default = excluded.is_default;
+                """;
+            cmd.Parameters.AddWithValue("$id", category.Id.ToString("D"));
+            cmd.Parameters.AddWithValue("$name", category.Name);
+            cmd.Parameters.AddWithValue("$save_dir", string.IsNullOrWhiteSpace(category.SaveDirectory) ? DBNull.Value : category.SaveDirectory);
+            cmd.Parameters.AddWithValue("$exts", JsonSerializer.Serialize(category.Extensions, JsonOptions));
+            cmd.Parameters.AddWithValue("$is_default", category.IsDefault ? 1 : 0);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task DeleteCategoryAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM categories WHERE id = $id AND is_default = 0;";
+            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Proxy Rules ====================
+
+    public async Task<IReadOnlyList<ProxyRule>> GetAllProxyRulesAsync(CancellationToken cancellationToken = default)
+    {
+        var list = new List<ProxyRule>();
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM proxy_rules ORDER BY priority ASC, created_utc ASC;";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var proxy = new ProxyConfig(
+                (ProxyMode)reader.GetInt32(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetInt32(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9));
+            list.Add(new ProxyRule(
+                Guid.Parse(reader.GetString(0)),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetInt32(3),
+                reader.GetInt32(4) != 0,
+                proxy,
+                DateTimeOffset.Parse(reader.GetString(10))));
+        }
+
+        return list;
+    }
+
+    public async Task UpsertProxyRuleAsync(ProxyRule rule, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rule);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO proxy_rules (
+                    id, name, pattern, priority, is_enabled,
+                    proxy_mode, proxy_host, proxy_port, proxy_username, proxy_password, created_utc
+                ) VALUES (
+                    $id, $name, $pattern, $priority, $is_enabled,
+                    $proxy_mode, $proxy_host, $proxy_port, $proxy_username, $proxy_password, $created_utc
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    pattern = excluded.pattern,
+                    priority = excluded.priority,
+                    is_enabled = excluded.is_enabled,
+                    proxy_mode = excluded.proxy_mode,
+                    proxy_host = excluded.proxy_host,
+                    proxy_port = excluded.proxy_port,
+                    proxy_username = excluded.proxy_username,
+                    proxy_password = excluded.proxy_password;
+                """;
+            cmd.Parameters.AddWithValue("$id", rule.Id.ToString("D"));
+            cmd.Parameters.AddWithValue("$name", rule.Name);
+            cmd.Parameters.AddWithValue("$pattern", rule.Pattern);
+            cmd.Parameters.AddWithValue("$priority", rule.Priority);
+            cmd.Parameters.AddWithValue("$is_enabled", rule.IsEnabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("$proxy_mode", (int)rule.Proxy.Mode);
+            cmd.Parameters.AddWithValue("$proxy_host", (object?)rule.Proxy.Host ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$proxy_port", rule.Proxy.Port);
+            cmd.Parameters.AddWithValue("$proxy_username", (object?)rule.Proxy.Username ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$proxy_password", (object?)rule.Proxy.Password ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$created_utc", rule.CreatedUtc.ToString("O"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task DeleteProxyRuleAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM proxy_rules WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Settings ====================
+
+    public async Task<AppSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM settings WHERE key = 'app_settings';";
+        object? raw = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        if (raw is string json && !string.IsNullOrWhiteSpace(json))
+        {
+            var parsed = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+            if (parsed is not null)
+            {
+                return parsed;
+            }
+        }
+
+        return new AppSettings { DefaultDownloadDirectory = _defaultDownloadDirectory };
+    }
+
+    public async Task SaveSettingsAsync(AppSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO settings (key, value) VALUES ('app_settings', $val)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """;
+            cmd.Parameters.AddWithValue("$val", JsonSerializer.Serialize(settings, JsonOptions));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    // ==================== Helpers ====================
+
+    private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken)
+    {
+        var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return conn;
+    }
+
+    private static async Task ExecuteNonQueryAsync(SqliteConnection conn, string sql, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SeedDefaultsIfEmptyAsync(SqliteConnection conn, CancellationToken cancellationToken)
+    {
+        // Seed default queues.
+        await using (var countCmd = conn.CreateCommand())
+        {
+            countCmd.CommandText = "SELECT COUNT(1) FROM queues;";
+            long count = Convert.ToInt64(await countCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            if (count == 0)
+            {
+                var mainQueue = new DownloadQueue(Guid.Parse("11111111-1111-1111-1111-111111111101"), "Main Queue", 3, IsDefault: true);
+                var secondaryQueue = new DownloadQueue(Guid.Parse("11111111-1111-1111-1111-111111111102"), "Secondary Queue", 2, IsDefault: false);
+                await InsertQueueRawAsync(conn, mainQueue, cancellationToken).ConfigureAwait(false);
+                await InsertQueueRawAsync(conn, secondaryQueue, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // Seed default categories.
+        await using (var countCmd = conn.CreateCommand())
+        {
+            countCmd.CommandText = "SELECT COUNT(1) FROM categories;";
+            long count = Convert.ToInt64(await countCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            if (count == 0)
+            {
+                DownloadCategory[] defaults =
+                [
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222201"), "General", null, [], IsDefault: true),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222202"), "Compressed", null, [".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2", ".tar.gz", ".tar.xz", ".tar.bz2"]),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222203"), "Programs", null, [".exe", ".msi", ".msix", ".dmg", ".deb", ".rpm", ".apk", ".appimage"]),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222204"), "Documents", null, [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".epub", ".md"]),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222205"), "Videos", null, [".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv"]),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222206"), "Music", null, [".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".opus"]),
+                    new(Guid.Parse("22222222-2222-2222-2222-222222222207"), "Images", null, [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".iso", ".img"])
+                ];
+
+                foreach (var cat in defaults)
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = """
+                        INSERT INTO categories (id, name, save_directory, extensions_json, is_default)
+                        VALUES ($id, $name, NULL, $exts, $is_default);
+                        """;
+                    cmd.Parameters.AddWithValue("$id", cat.Id.ToString("D"));
+                    cmd.Parameters.AddWithValue("$name", cat.Name);
+                    cmd.Parameters.AddWithValue("$exts", JsonSerializer.Serialize(cat.Extensions, JsonOptions));
+                    cmd.Parameters.AddWithValue("$is_default", cat.IsDefault ? 1 : 0);
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    private static async Task InsertQueueRawAsync(SqliteConnection conn, DownloadQueue queue, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO queues (id, name, max_concurrent, is_default, schedule_enabled, schedule_start_time, schedule_stop_time, schedule_days_mask, stop_action)
+            VALUES ($id, $name, $max_concurrent, $is_default, 0, NULL, NULL, $days_mask, $stop_action);
+            """;
+        cmd.Parameters.AddWithValue("$id", queue.Id.ToString("D"));
+        cmd.Parameters.AddWithValue("$name", queue.Name);
+        cmd.Parameters.AddWithValue("$max_concurrent", queue.EffectiveMaxConcurrentDownloads);
+        cmd.Parameters.AddWithValue("$is_default", queue.IsDefault ? 1 : 0);
+        cmd.Parameters.AddWithValue("$days_mask", queue.ScheduleDaysMask);
+        cmd.Parameters.AddWithValue("$stop_action", (int)queue.StopAction);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void BindDownloadParameters(SqliteCommand cmd, DownloadJob job)
+    {
+        cmd.Parameters.AddWithValue("$id", job.Id.ToString("D"));
+        cmd.Parameters.AddWithValue("$url", job.Url.AbsoluteUri);
+        cmd.Parameters.AddWithValue("$final_url", job.FinalUrl is not null ? job.FinalUrl.AbsoluteUri : DBNull.Value);
+        cmd.Parameters.AddWithValue("$destination_path", job.DestinationPath);
+        cmd.Parameters.AddWithValue("$temp_file_path", job.TempFilePath);
+        cmd.Parameters.AddWithValue("$file_name", job.FileName);
+        cmd.Parameters.AddWithValue("$category_id", job.CategoryId.ToString("D"));
+        cmd.Parameters.AddWithValue("$queue_id", job.QueueId.ToString("D"));
+        cmd.Parameters.AddWithValue("$status", (int)job.Status);
+        cmd.Parameters.AddWithValue("$total_bytes", job.TotalBytes.HasValue ? job.TotalBytes.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("$downloaded_bytes", job.DownloadedBytes);
+        cmd.Parameters.AddWithValue("$supports_range", job.SupportsRange ? 1 : 0);
+        cmd.Parameters.AddWithValue("$etag", (object?)job.ETag ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$last_modified", job.LastModified.HasValue ? job.LastModified.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$content_type", (object?)job.ContentType ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$headers_json", JsonSerializer.Serialize(job.Headers, JsonOptions));
+        cmd.Parameters.AddWithValue("$proxy_mode", (int)job.Proxy.Mode);
+        cmd.Parameters.AddWithValue("$proxy_host", (object?)job.Proxy.Host ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$proxy_port", job.Proxy.Port);
+        cmd.Parameters.AddWithValue("$proxy_username", (object?)job.Proxy.Username ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$proxy_password", (object?)job.Proxy.Password ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$is_proxy_overridden", job.IsProxyOverridden ? 1 : 0);
+        cmd.Parameters.AddWithValue("$max_connections", job.MaxConnections);
+        cmd.Parameters.AddWithValue("$rate_limit_bps", job.PerDownloadRateLimitBytesPerSecond);
+        cmd.Parameters.AddWithValue("$error_code", (object?)job.ErrorCode ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$error_message", (object?)job.ErrorMessage ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$created_utc", job.CreatedUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$updated_utc", job.UpdatedUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$completed_utc", job.CompletedUtc.HasValue ? job.CompletedUtc.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$sort_order", job.SortOrder);
+    }
+
+    private static DownloadJob ReadDownloadJob(SqliteDataReader r)
+    {
+        var headersJson = r.GetString(15);
+        var headers = JsonSerializer.Deserialize<Dictionary<string, string>>(headersJson, JsonOptions) ?? [];
+        var proxy = new ProxyConfig(
+            (ProxyMode)r.GetInt32(16),
+            r.IsDBNull(17) ? null : r.GetString(17),
+            r.GetInt32(18),
+            r.IsDBNull(19) ? null : r.GetString(19),
+            r.IsDBNull(20) ? null : r.GetString(20));
+
+        return new DownloadJob(
+            Id: Guid.Parse(r.GetString(0)),
+            Url: new Uri(r.GetString(1)),
+            FinalUrl: r.IsDBNull(2) ? null : new Uri(r.GetString(2)),
+            DestinationPath: r.GetString(3),
+            TempFilePath: r.GetString(4),
+            FileName: r.GetString(5),
+            CategoryId: Guid.Parse(r.GetString(6)),
+            QueueId: Guid.Parse(r.GetString(7)),
+            Status: (DownloadStatus)r.GetInt32(8),
+            TotalBytes: r.IsDBNull(9) ? null : r.GetInt64(9),
+            DownloadedBytes: r.GetInt64(10),
+            SupportsRange: r.GetInt32(11) != 0,
+            ETag: r.IsDBNull(12) ? null : r.GetString(12),
+            LastModified: r.IsDBNull(13) ? null : DateTimeOffset.Parse(r.GetString(13)),
+            ContentType: r.IsDBNull(14) ? null : r.GetString(14),
+            Headers: headers,
+            Proxy: proxy,
+            IsProxyOverridden: r.GetInt32(21) != 0,
+            MaxConnections: r.GetInt32(22),
+            PerDownloadRateLimitBytesPerSecond: r.GetInt64(23),
+            ErrorCode: r.IsDBNull(24) ? null : r.GetString(24),
+            ErrorMessage: r.IsDBNull(25) ? null : r.GetString(25),
+            CreatedUtc: DateTimeOffset.Parse(r.GetString(26)),
+            UpdatedUtc: DateTimeOffset.Parse(r.GetString(27)),
+            CompletedUtc: r.IsDBNull(28) ? null : DateTimeOffset.Parse(r.GetString(28)),
+            SortOrder: r.GetInt32(29));
+    }
+
+    private static DownloadQueue ReadQueue(SqliteDataReader r) =>
+        new(
+            Id: Guid.Parse(r.GetString(0)),
+            Name: r.GetString(1),
+            MaxConcurrentDownloads: r.GetInt32(2),
+            IsDefault: r.GetInt32(3) != 0,
+            ScheduleEnabled: r.GetInt32(4) != 0,
+            ScheduleStartTime: r.IsDBNull(5) ? null : TimeOnly.Parse(r.GetString(5)),
+            ScheduleStopTime: r.IsDBNull(6) ? null : TimeOnly.Parse(r.GetString(6)),
+            ScheduleDaysMask: r.GetInt32(7),
+            StopAction: (QueueStopAction)r.GetInt32(8));
+
+    public ValueTask DisposeAsync()
+    {
+        SqliteConnection.ClearAllPools();
+        _writeGate.Dispose();
+        return ValueTask.CompletedTask;
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "flowpull-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Chromium Manifest V3 extension for Flowpull download manager.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

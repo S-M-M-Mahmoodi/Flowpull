@@ -1,0 +1,430 @@
+using System.Net;
+using System.Text;
+using Flowpull.Engine.Models;
+
+namespace Flowpull.Engine.Validation;
+
+internal readonly record struct ParsedContentRange(long? Start, long? End, long? TotalLength)
+{
+    public bool HasRange => Start.HasValue && End.HasValue;
+}
+
+internal readonly record struct ValidationResult(bool IsValid, bool IsFatal, string? ErrorCode, string? Reason)
+{
+    public static ValidationResult Ok { get; } = new(true, false, null, null);
+    public static ValidationResult Recoverable(string errorCode, string reason) => new(false, false, errorCode, reason);
+    public static ValidationResult Fatal(string errorCode, string reason) => new(false, true, errorCode, reason);
+}
+
+/// <summary>
+/// Anti-corruption validation for HTTP headers and initial response bytes before touching disk.
+/// </summary>
+internal static class ResponseValidator
+{
+    private static readonly string[] HtmlMarkers =
+    [
+        "<!doctype html",
+        "<html",
+        "<head>",
+        "<head ",
+        "<title>error",
+        "<title>4",
+        "<title>5",
+        "<body"
+    ];
+
+    private static readonly string[] ErrorTextSignatures =
+    [
+        "too many connections",
+        "too many requests",
+        "rate limit",
+        "connection limit",
+        "bandwidth limit",
+        "service unavailable",
+        "access denied",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "429 too many"
+    ];
+
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".log", ".csv", ".tsv", ".md", ".json", ".xml", ".html", ".htm", ".yaml", ".yml", ".ini", ".cfg", ".conf"
+    };
+
+    public static ParsedContentRange? ParseContentRange(string? headerValue)
+    {
+        if (string.IsNullOrWhiteSpace(headerValue))
+        {
+            return null;
+        }
+
+        string trimmed = headerValue.Trim();
+        if (!trimmed.StartsWith("bytes ", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string spec = trimmed[6..].Trim();
+        int slashIndex = spec.IndexOf('/');
+        if (slashIndex < 0)
+        {
+            return null;
+        }
+
+        string rangePart = spec[..slashIndex].Trim();
+        string totalPart = spec[(slashIndex + 1)..].Trim();
+
+        long? totalLength = null;
+        if (totalPart != "*")
+        {
+            if (!long.TryParse(totalPart, out long parsedTotal) || parsedTotal < 0)
+            {
+                return null;
+            }
+
+            totalLength = parsedTotal;
+        }
+
+        if (rangePart == "*")
+        {
+            return new ParsedContentRange(null, null, totalLength);
+        }
+
+        int dashIndex = rangePart.IndexOf('-');
+        if (dashIndex <= 0)
+        {
+            return null;
+        }
+
+        if (!long.TryParse(rangePart[..dashIndex].Trim(), out long start) ||
+            !long.TryParse(rangePart[(dashIndex + 1)..].Trim(), out long end) ||
+            start < 0 || end < start)
+        {
+            return null;
+        }
+
+        if (totalLength.HasValue && end >= totalLength.Value)
+        {
+            return null;
+        }
+
+        return new ParsedContentRange(start, end, totalLength);
+    }
+
+    public static string? NormalizeMediaType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            return null;
+        }
+
+        int semi = contentType.IndexOf(';');
+        string media = semi >= 0 ? contentType[..semi] : contentType;
+        return media.Trim().ToLowerInvariant();
+    }
+
+    public static string? GetETag(HttpResponseMessage response)
+    {
+        if (response.Headers.ETag is not null)
+        {
+            return response.Headers.ETag.ToString();
+        }
+
+        return response.Headers.TryGetValues("ETag", out var values)
+            ? values.FirstOrDefault()?.Trim()
+            : null;
+    }
+
+    public static ValidationResult ValidateResumeProbeHeaders(
+        HttpResponseMessage response,
+        long requestedStart,
+        ResourceMetadata baseline)
+    {
+        // Reject validator changes immediately (fatal) so we never mix bytes from different file versions.
+        string? etag = GetETag(response);
+        if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
+            !string.IsNullOrWhiteSpace(etag) &&
+            !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+        {
+            return ValidationResult.Fatal(
+                DownloadErrorCodes.ETagMismatch,
+                $"ETag changed from '{baseline.ETag}' to '{etag}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(baseline.ETag) &&
+            baseline.LastModified.HasValue &&
+            response.Content.Headers.LastModified.HasValue &&
+            baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
+        {
+            return ValidationResult.Fatal(
+                DownloadErrorCodes.ResourceChanged,
+                $"Last-Modified changed from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+        }
+
+        if (requestedStart > 0 && response.StatusCode != HttpStatusCode.PartialContent)
+        {
+            return ValidationResult.Recoverable(
+                DownloadErrorCodes.InvalidContentRange,
+                $"Expected 206 Partial Content for offset {requestedStart}, got {(int)response.StatusCode}.");
+        }
+
+        if (response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            string? crHeader = response.Content.Headers.TryGetValues("Content-Range", out var vals)
+                ? vals.FirstOrDefault()
+                : response.Content.Headers.ContentRange?.ToString();
+
+            var parsed = ParseContentRange(crHeader);
+            if (!parsed.HasValue || !parsed.Value.HasRange)
+            {
+                return ValidationResult.Recoverable(
+                    DownloadErrorCodes.InvalidContentRange,
+                    $"Missing or malformed Content-Range header: '{crHeader}'.");
+            }
+
+            if (parsed.Value.Start != requestedStart)
+            {
+                return ValidationResult.Recoverable(
+                    DownloadErrorCodes.InvalidContentRange,
+                    $"Expected Content-Range start {requestedStart}, got {parsed.Value.Start}.");
+            }
+
+            if (baseline.TotalLength.HasValue &&
+                parsed.Value.TotalLength.HasValue &&
+                parsed.Value.TotalLength.Value != baseline.TotalLength.Value)
+            {
+                return ValidationResult.Fatal(
+                    DownloadErrorCodes.ResourceChanged,
+                    $"Resource total length changed from {baseline.TotalLength.Value} to {parsed.Value.TotalLength.Value}.");
+            }
+        }
+
+        return CheckContentTypeSwitch(response, baseline);
+    }
+
+    public static ValidationResult ValidateSecondaryResponseHeaders(
+        HttpResponseMessage response,
+        long requestedStart,
+        ResourceMetadata baseline)
+    {
+        if (response.StatusCode != HttpStatusCode.PartialContent)
+        {
+            return ValidationResult.Recoverable(
+                DownloadErrorCodes.InvalidContentRange,
+                $"Expected 206 Partial Content for segment at {requestedStart}, got {(int)response.StatusCode}.");
+        }
+
+        string? etag = GetETag(response);
+        if (!string.IsNullOrWhiteSpace(baseline.ETag) &&
+            !string.IsNullOrWhiteSpace(etag) &&
+            !string.Equals(baseline.ETag, etag, StringComparison.Ordinal))
+        {
+            return ValidationResult.Fatal(
+                DownloadErrorCodes.ETagMismatch,
+                $"ETag changed mid-download from '{baseline.ETag}' to '{etag}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(baseline.ETag) &&
+            baseline.LastModified.HasValue &&
+            response.Content.Headers.LastModified.HasValue &&
+            baseline.LastModified.Value != response.Content.Headers.LastModified.Value)
+        {
+            return ValidationResult.Fatal(
+                DownloadErrorCodes.ResourceChanged,
+                $"Last-Modified changed mid-download from '{baseline.LastModified:O}' to '{response.Content.Headers.LastModified:O}'.");
+        }
+
+        string? crHeader = response.Content.Headers.ContentRange?.ToString();
+        var parsed = ParseContentRange(crHeader);
+        if (!parsed.HasValue || !parsed.Value.HasRange)
+        {
+            return ValidationResult.Recoverable(
+                DownloadErrorCodes.InvalidContentRange,
+                $"Missing or invalid Content-Range header: '{crHeader}'.");
+        }
+
+        if (parsed.Value.Start != requestedStart)
+        {
+            return ValidationResult.Recoverable(
+                DownloadErrorCodes.InvalidContentRange,
+                $"Content-Range start mismatch: requested {requestedStart}, got {parsed.Value.Start}.");
+        }
+
+        if (baseline.TotalLength.HasValue &&
+            parsed.Value.TotalLength.HasValue &&
+            parsed.Value.TotalLength.Value != baseline.TotalLength.Value)
+        {
+            return ValidationResult.Fatal(
+                DownloadErrorCodes.ResourceChanged,
+                $"Total length mismatch: expected {baseline.TotalLength.Value}, got {parsed.Value.TotalLength.Value}.");
+        }
+
+        return CheckContentTypeSwitch(response, baseline);
+    }
+
+    public static ValidationResult ValidateInitialPayloadBytes(
+        ReadOnlySpan<byte> buffer,
+        bool reachedEof,
+        long requestedStart,
+        string? responseContentType,
+        ResourceMetadata? baseline,
+        Uri url,
+        long? expectedTotalLength)
+    {
+        if (buffer.IsEmpty)
+        {
+            return ValidationResult.Ok;
+        }
+
+        string? normalizedType = NormalizeMediaType(responseContentType);
+        string? baselineType = NormalizeMediaType(baseline?.ContentType);
+        bool expectsTextOrHtml = IsTextOrMarkupMediaType(baselineType) ||
+                                 (baselineType is null && (IsTextOrMarkupMediaType(normalizedType) || HasTextExtension(url)));
+
+        // Inspect at most the first 1024 bytes for disguised HTML/plain-text error payloads.
+        int inspectLength = Math.Min(buffer.Length, 1024);
+        ReadOnlySpan<byte> sample = buffer[..inspectLength];
+
+        if (!IsMostlyPrintableText(sample))
+        {
+            return ValidationResult.Ok;
+        }
+
+        string text = Encoding.UTF8.GetString(sample).TrimStart();
+        string lower = text.ToLowerInvariant();
+
+        // Check for HTML error pages when caller does not expect HTML.
+        bool expectsHtml = string.Equals(baselineType, "text/html", StringComparison.Ordinal) ||
+                           string.Equals(baselineType, "application/xhtml+xml", StringComparison.Ordinal) ||
+                           HasHtmlExtension(url);
+
+        if (!expectsHtml)
+        {
+            foreach (string marker in HtmlMarkers)
+            {
+                if (lower.StartsWith(marker, StringComparison.Ordinal) ||
+                    (lower.Contains(marker, StringComparison.Ordinal) && (!expectsTextOrHtml || requestedStart > 0 || reachedEof)))
+                {
+                    return ValidationResult.Recoverable(
+                        DownloadErrorCodes.CorruptPayloadDetected,
+                        $"Detected disguised HTML payload ('{marker}') instead of binary content.");
+                }
+            }
+        }
+
+        // Check for plain-text server throttling/error messages disguised as 200/206 payloads.
+        bool isShortOrMismatch = reachedEof ||
+                                 (expectedTotalLength.HasValue && expectedTotalLength.Value > 0 && buffer.Length < 4096 && expectedTotalLength.Value < 4096) ||
+                                 !expectsTextOrHtml;
+
+        if (isShortOrMismatch && (requestedStart == 0 || !expectsTextOrHtml || reachedEof))
+        {
+            foreach (string sig in ErrorTextSignatures)
+            {
+                if (lower.Contains(sig, StringComparison.Ordinal))
+                {
+                    // Avoid false positive on legitimate large non-EOF text files matching a stray word.
+                    if (expectsTextOrHtml && !reachedEof && buffer.Length >= 512)
+                    {
+                        continue;
+                    }
+
+                    return ValidationResult.Recoverable(
+                        DownloadErrorCodes.CorruptPayloadDetected,
+                        $"Detected disguised server error payload containing '{sig}'.");
+                }
+            }
+        }
+
+        return ValidationResult.Ok;
+    }
+
+    public static string? ExtractFileName(HttpResponseMessage response, Uri finalUrl)
+    {
+        var cd = response.Content.Headers.ContentDisposition;
+        string? raw = cd?.FileNameStar ?? cd?.FileName;
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            raw = raw.Trim().Trim('"');
+            return SanitizeFileName(raw);
+        }
+
+        string path = Uri.UnescapeDataString(finalUrl.AbsolutePath);
+        string segment = Path.GetFileName(path);
+        return string.IsNullOrWhiteSpace(segment) ? null : SanitizeFileName(segment);
+    }
+
+    private static ValidationResult CheckContentTypeSwitch(HttpResponseMessage response, ResourceMetadata baseline)
+    {
+        string? baselineType = NormalizeMediaType(baseline.ContentType);
+        string? currentType = NormalizeMediaType(response.Content.Headers.ContentType?.MediaType);
+
+        if (string.IsNullOrWhiteSpace(baselineType) || string.IsNullOrWhiteSpace(currentType))
+        {
+            return ValidationResult.Ok;
+        }
+
+        if (!IsTextOrMarkupMediaType(baselineType) &&
+            (currentType is "text/html" or "application/xhtml+xml" or "text/plain"))
+        {
+            return ValidationResult.Recoverable(
+                DownloadErrorCodes.ContentTypeMismatch,
+                $"Unexpected Content-Type switch from '{baselineType}' to '{currentType}'.");
+        }
+
+        return ValidationResult.Ok;
+    }
+
+    private static bool IsTextOrMarkupMediaType(string? mediaType) =>
+        !string.IsNullOrWhiteSpace(mediaType) &&
+        (mediaType.StartsWith("text/", StringComparison.Ordinal) ||
+         mediaType is "application/xhtml+xml" or "application/json" or "application/xml");
+
+    private static bool HasTextExtension(Uri url)
+    {
+        string ext = Path.GetExtension(url.AbsolutePath);
+        return !string.IsNullOrEmpty(ext) && TextExtensions.Contains(ext);
+    }
+
+    private static bool HasHtmlExtension(Uri url)
+    {
+        string ext = Path.GetExtension(url.AbsolutePath);
+        return ext.Equals(".html", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".htm", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".xhtml", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsMostlyPrintableText(ReadOnlySpan<byte> sample)
+    {
+        int printable = 0;
+        foreach (byte b in sample)
+        {
+            if (b == 0)
+            {
+                return false;
+            }
+
+            if ((b >= 0x20 && b <= 0x7E) || b is (byte)'\r' or (byte)'\n' or (byte)'\t')
+            {
+                printable++;
+            }
+        }
+
+        return printable * 100 >= sample.Length * 85;
+    }
+
+    private static string? SanitizeFileName(string name)
+    {
+        char[] invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            sb.Append(Array.IndexOf(invalid, c) >= 0 ? '_' : c);
+        }
+
+        string sanitized = sb.ToString().Trim();
+        return string.IsNullOrWhiteSpace(sanitized) ? null : sanitized;
+    }
+}
